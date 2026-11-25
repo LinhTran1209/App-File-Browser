@@ -72,9 +72,9 @@ class MediaTypeTest {
         val configuration = mediaStreamConfiguration("jwt-token")
 
         assertEquals("jwt-token", configuration.headers["X-Auth"])
-        assertEquals(15_000, configuration.minBufferMs)
+        assertEquals(12_000, configuration.minBufferMs)
         assertEquals(50_000, configuration.maxBufferMs)
-        assertEquals(2_500, configuration.bufferForPlaybackMs)
-        assertEquals(5_000, configuration.bufferForPlaybackAfterRebufferMs)
+        assertEquals(1_000, configuration.bufferForPlaybackMs)
+        assertEquals(2_500, configuration.bufferForPlaybackAfterRebufferMs)
     }
 }

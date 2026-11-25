@@ -113,10 +113,10 @@ import okhttp3.OkHttpClient
 
 internal data class MediaStreamConfiguration(
     val headers: Map<String, String>,
-    val minBufferMs: Int = 15_000,
+    val minBufferMs: Int = 12_000,
     val maxBufferMs: Int = 50_000,
-    val bufferForPlaybackMs: Int = 2_500,
-    val bufferForPlaybackAfterRebufferMs: Int = 5_000,
+    val bufferForPlaybackMs: Int = 1_000,
+    val bufferForPlaybackAfterRebufferMs: Int = 2_500,
 )
 
 internal enum class StreamFailureAction { RefreshAndReprepare, ShowLocalError, IgnoreWhileRefreshing }
@@ -358,6 +358,7 @@ internal fun MediaPreview(
     }
     LaunchedEffect(profile.id, item.path, mimeType) {
         if (mimeType?.startsWith("video/") == true) {
+            delay(3_000)
             requestVideoThumbnailOffMain {
                 sessionRepository.requestVideoThumbnail(profile, item.path)
             }
@@ -419,7 +420,14 @@ internal fun MediaPreview(
 
                 availableSubtitles = foundSubtitles
                 if (foundSubtitles.isNotEmpty() && selectedSubtitle == null) {
-                    selectedSubtitle = foundSubtitles.first()
+                    val firstExternal = foundSubtitles.firstOrNull { it.type == "external" }
+                    if (firstExternal != null) {
+                        selectedSubtitle = firstExternal
+                        subtitlesEnabled = true
+                    } else {
+                        selectedSubtitle = null
+                        subtitlesEnabled = false
+                    }
                 }
             }
         }

@@ -20,7 +20,10 @@ import com.j2team.fileserver.feature.sync.RemoteChangePage
 import com.j2team.fileserver.feature.sync.SyncEntry
 import com.j2team.fileserver.feature.sync.ServerIdentityStore
 import java.io.File
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.io.InputStream
@@ -34,17 +37,20 @@ class SessionRepository(
     private val identityStore: ServerIdentityStore? = null,
 ) {
     private val permissionCache = SessionPermissionCache()
+    private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     fun isReachable(profile: ServerProfile): Boolean = transport.isReachable(profile)
-    suspend fun open(profile: ServerProfile): Result<AuthenticatedSession> =
-        authenticated(profile) { token ->
-            transport.syncIdentityResult(profile, token).map { identity ->
-                identityStore?.put(profile.id, identity)
-                identityStore?.linkLegacyFolders(profile, identity, transport)
-            }
-        }.map {
-            AuthenticatedSession(profile, tokenStore[profile.id].orEmpty())
+    suspend fun open(profile: ServerProfile): Result<AuthenticatedSession> {
+        val existingToken = tokenStore[profile.id].orEmpty()
+        if (existingToken.isNotBlank()) {
+            bindIdentityAsync(profile, existingToken)
+            return Result.success(AuthenticatedSession(profile, existingToken))
         }
+        return renew(profile).map { renewedToken ->
+            bindIdentityAsync(profile, renewedToken)
+            AuthenticatedSession(profile, renewedToken)
+        }
+    }
 
     suspend fun login(
         profile: ServerProfile,
@@ -57,7 +63,7 @@ class SessionRepository(
             secretStore.put(profile.id, StoredCredential(username, password))
             permissionCache.clear(profile.id)
             tokenStore[profile.id] = token
-            bindIdentity(profile, token)
+            bindIdentityAsync(profile, token)
             AuthenticatedSession(profile, token)
         } finally {
             password.fill('\u0000')
@@ -116,6 +122,13 @@ class SessionRepository(
         onProgress: ((bytesRead: Long, totalBytes: Long) -> Unit)? = null,
     ): Result<Unit> = authenticated(profile) { token ->
         transport.downloadToResult(profile, token, remotePath, startOffset, openDestination, onProgress)
+    }
+
+    private fun bindIdentityAsync(profile: ServerProfile, token: String) {
+        if (identityStore == null) return
+        backgroundScope.launch {
+            runCatching { bindIdentity(profile, token) }
+        }
     }
 
     private fun bindIdentity(profile: ServerProfile, token: String) {
@@ -388,6 +401,14 @@ class SessionRepository(
         destination: File,
     ): Result<File> = authenticated(profile) { token ->
         transport.downloadComicPageResult(profile, token, remotePath, pageIndex, destination)
+    }
+
+    suspend fun downloadBigPreviewImage(
+        profile: ServerProfile,
+        remotePath: String,
+        destination: File,
+    ): Result<File> = authenticated(profile) { token ->
+        transport.previewBigImageResult(profile, token, remotePath, destination)
     }
 
     suspend fun downloadPreviewImage(

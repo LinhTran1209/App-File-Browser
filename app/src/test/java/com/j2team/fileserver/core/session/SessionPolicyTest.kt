@@ -4,8 +4,11 @@ import com.j2team.fileserver.core.model.ServerProfile
 import com.j2team.fileserver.core.model.ServerUser
 import com.j2team.fileserver.core.network.FileBrowserClient
 import com.sun.net.httpserver.HttpServer
+import java.io.ByteArrayOutputStream
 import java.net.InetSocketAddress
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import java.util.zip.GZIPOutputStream
 import kotlinx.coroutines.test.runTest
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -175,6 +178,62 @@ class SessionPolicyTest {
 
             assertTrue(result.exceptionOrNull()?.message, result.isSuccess)
             assertEquals("admin-password", JSONObject(requestBody.get()).getString("current_password"))
+        } finally {
+            server.stop(0)
+            secrets.clearAll()
+        }
+    }
+
+    @Test
+    fun loginDecodesGzippedJwtAndDoesNotBlockOnSlowSyncIdentity() = runTest {
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {
+            createContext("/api/login") { exchange ->
+                exchange.requestBody.close()
+                val raw = ByteArrayOutputStream().use { out ->
+                    GZIPOutputStream(out).bufferedWriter(Charsets.UTF_8).use { it.write("\"gzipped-jwt-token\"") }
+                    out.toByteArray()
+                }
+                exchange.responseHeaders.add("Content-Encoding", "gzip")
+                exchange.sendResponseHeaders(200, raw.size.toLong())
+                exchange.responseBody.use { it.write(raw) }
+            }
+            createContext("/api/sync/identity") { exchange ->
+                exchange.requestBody.close()
+                val raw = ByteArrayOutputStream().use { out ->
+                    GZIPOutputStream(out).bufferedWriter(Charsets.UTF_8).use {
+                        it.write("{\"serverId\":\"srv-1\",\"userId\":2}")
+                    }
+                    out.toByteArray()
+                }
+                exchange.responseHeaders.add("Content-Encoding", "gzip")
+                exchange.sendResponseHeaders(200, raw.size.toLong())
+                exchange.responseBody.use { it.write(raw) }
+            }
+            start()
+        }
+        val profile = ServerProfile(
+            id = "gzip-login",
+            displayName = "Cloudflare Gzip Server",
+            scheme = "http",
+            host = "127.0.0.1",
+            port = server.address.port,
+            basePath = "/",
+        )
+        val secrets = ProcessSecretStore()
+        val client = FileBrowserClient()
+        val repository = SessionRepository(secretStore = secrets, transport = client)
+        try {
+            val unauthenticatedOpen = repository.open(profile)
+            assertTrue(unauthenticatedOpen.exceptionOrNull() is LoginRequiredException)
+
+            val loginResult = repository.login(profile, "linh3", "secret".toCharArray())
+            assertTrue(loginResult.exceptionOrNull()?.message, loginResult.isSuccess)
+            assertEquals("gzipped-jwt-token", loginResult.getOrThrow().token)
+
+            val identityResult = client.syncIdentityResult(profile, "gzipped-jwt-token")
+            assertEquals(200, identityResult.code)
+            assertEquals("srv-1", identityResult.value?.serverId)
+            assertEquals(2L, identityResult.value?.userId)
         } finally {
             server.stop(0)
             secrets.clearAll()

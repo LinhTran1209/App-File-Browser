@@ -102,6 +102,8 @@ import com.j2team.fileserver.feature.sync.SyncFolderStore
 import com.j2team.fileserver.feature.sync.ServerIdentityStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.util.Locale
 import java.text.SimpleDateFormat
@@ -1116,6 +1118,8 @@ private object ThumbnailMemoryCache {
     val cache = object : android.util.LruCache<String, android.graphics.Bitmap>(cacheSize) {
         override fun sizeOf(key: String, bitmap: android.graphics.Bitmap): Int = bitmap.byteCount / 1024
     }
+    val imageNetworkGate = Semaphore(4)
+    val videoNetworkGate = Semaphore(2)
 }
 
 @Composable
@@ -1169,30 +1173,34 @@ private fun ResourceVisual(
                         AppCacheManager.recordAccess(cacheFile)
                         cachedBitmap
                     } else if (previewKind == PreviewKind.Image) {
-                        cacheFile.delete()
-                        cacheFile.parentFile?.mkdirs()
-                        sessionRepository.thumbnail(profile, item.path, cacheFile)
-                        AppCacheManager.recordWrite(context, cacheFile)
-                        BitmapFactory.decodeFile(cacheFile.path)
-                    } else {
-                        cacheFile.delete()
-                        cacheFile.parentFile?.mkdirs()
-                        val ready = fetchSharedVideoThumbnail(
-                            fetch = {
-                                cacheFile.delete()
-                                sessionRepository.cachedVideoThumbnail(profile, item.path, cacheFile).isSuccess &&
-                                    cacheFile.isFile && cacheFile.length() > 0L
-                            },
-                            queue = {
-                                sessionRepository.requestVideoThumbnail(profile, item.path).isSuccess
-                            },
-                        )
-                        if (ready) {
+                        ThumbnailMemoryCache.imageNetworkGate.withPermit {
+                            cacheFile.delete()
+                            cacheFile.parentFile?.mkdirs()
+                            sessionRepository.thumbnail(profile, item.path, cacheFile)
                             AppCacheManager.recordWrite(context, cacheFile)
                             BitmapFactory.decodeFile(cacheFile.path)
-                        } else {
+                        }
+                    } else {
+                        ThumbnailMemoryCache.videoNetworkGate.withPermit {
                             cacheFile.delete()
-                            null
+                            cacheFile.parentFile?.mkdirs()
+                            val ready = fetchSharedVideoThumbnail(
+                                fetch = {
+                                    cacheFile.delete()
+                                    sessionRepository.cachedVideoThumbnail(profile, item.path, cacheFile).isSuccess &&
+                                        cacheFile.isFile && cacheFile.length() > 0L
+                                },
+                                queue = {
+                                    sessionRepository.requestVideoThumbnail(profile, item.path).isSuccess
+                                },
+                            )
+                            if (ready) {
+                                AppCacheManager.recordWrite(context, cacheFile)
+                                BitmapFactory.decodeFile(cacheFile.path)
+                            } else {
+                                cacheFile.delete()
+                                null
+                            }
                         }
                     }
                     if (result != null) {

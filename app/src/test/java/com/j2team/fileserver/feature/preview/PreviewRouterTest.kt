@@ -104,4 +104,19 @@ class PreviewRouterTest {
         assertEquals("text/markdown", PreviewRouter.mimeType("notes.md"))
         assertEquals("application/octet-stream", PreviewRouter.mimeType("archive.zip"))
     }
+
+    @Test
+    fun skipsNetworkContentProbeForUnambiguousExtensions() {
+        org.junit.Assert.assertFalse(PreviewRouter.requiresContentProbe("photo.jpg"))
+        org.junit.Assert.assertFalse(PreviewRouter.requiresContentProbe("photo.HEIC"))
+        org.junit.Assert.assertFalse(PreviewRouter.requiresContentProbe("movie.mp4"))
+        org.junit.Assert.assertFalse(PreviewRouter.requiresContentProbe("movie.mkv"))
+        org.junit.Assert.assertFalse(PreviewRouter.requiresContentProbe("book.cbz"))
+        org.junit.Assert.assertFalse(PreviewRouter.requiresContentProbe("doc.pdf"))
+        org.junit.Assert.assertFalse(PreviewRouter.requiresContentProbe("notes.txt"))
+        org.junit.Assert.assertFalse(PreviewRouter.requiresContentProbe("stream.ts", "video/mp2t"))
+        assertTrue(PreviewRouter.requiresContentProbe("stream.ts", null))
+        assertTrue(PreviewRouter.requiresContentProbe("README"))
+        assertTrue(PreviewRouter.requiresContentProbe("archive.zip"))
+    }
 }

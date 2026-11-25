@@ -121,6 +121,20 @@ object PreviewRouter {
 
     fun canPreview(name: String): Boolean = kind(name) != PreviewKind.Unsupported
 
+    /**
+     * Only ambiguous `.ts` files, extensionless files, or unknown extensions require a 64KB network probe.
+     * Standard images, videos, audio, PDFs, comics, and known text extensions can be routed immediately in 0ms.
+     */
+    fun requiresContentProbe(name: String, declaredMimeType: String? = null): Boolean {
+        val ext = extension(name)
+        if (ext.isEmpty()) return true
+        if (ext == "ts") {
+            val mime = declaredMimeType?.substringBefore(';')?.trim()?.lowercase()
+            return mime != "video/mp2t"
+        }
+        return kind(name) == PreviewKind.Unsupported
+    }
+
     fun preferredMimeType(listed: String?, probed: String?): String? {
         val normalizedProbe = probed?.substringBefore(';')?.trim()?.lowercase()
         val normalizedListed = listed?.substringBefore(';')?.trim()?.lowercase()

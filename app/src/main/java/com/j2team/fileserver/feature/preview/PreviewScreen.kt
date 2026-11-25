@@ -47,6 +47,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.j2team.fileserver.R
 import com.j2team.fileserver.formatBytes
+import com.j2team.fileserver.core.cache.AppCacheManager
 import com.j2team.fileserver.core.model.RemoteResource
 import com.j2team.fileserver.core.model.ServerProfile
 import com.j2team.fileserver.core.session.SessionRepository
@@ -78,10 +79,27 @@ internal fun PreviewScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var kind by remember(item.path) { mutableStateOf<PreviewKind?>(null) }
+    val fastKind = remember(item.path, item.name, item.mimeType) {
+        if (!PreviewRouter.requiresContentProbe(item.name, item.mimeType)) {
+            PreviewRouter.kind(item.name, item.mimeType)
+        } else null
+    }
+    val fastMimeType = remember(item.path, item.name, item.mimeType, fastKind) {
+        fastKind?.let { PreviewRouter.resolvedMimeType(item.name, it, item.mimeType) }
+    }
+    var kind by remember(item.path) { mutableStateOf<PreviewKind?>(fastKind) }
     val temporaryFile = remember(item.path) { File(context.cacheDir, "preview-${UUID.randomUUID()}.tmp") }
-    var downloadedFile by remember(item.path) { mutableStateOf<File?>(null) }
-    var resolvedMimeType by remember(item.path) { mutableStateOf<String?>(null) }
+    val cachedImageFile = remember(profile.id, item.path, item.size) {
+        AppCacheManager.previewImageFile(context, profile.id, item.path, item.size)
+    }
+    var downloadedFile by remember(item.path) {
+        mutableStateOf<File?>(
+            if (fastKind == PreviewKind.Image && cachedImageFile.isFile && cachedImageFile.length() > 0L) {
+                cachedImageFile
+            } else null
+        )
+    }
+    var resolvedMimeType by remember(item.path) { mutableStateOf<String?>(fastMimeType) }
     var error by remember(item.path) { mutableStateOf<String?>(null) }
     var openLargeText by remember(item.path) { mutableStateOf(false) }
     val imageIndex = remember(item.path, imageSiblings) { imageSiblings.indexOfFirst { it.path == item.path } }
@@ -100,6 +118,11 @@ internal fun PreviewScreen(
         onDispose { temporaryFile.delete() }
     }
     LaunchedEffect(profile.id, item.path) {
+        if (fastKind != null) {
+            kind = fastKind
+            resolvedMimeType = fastMimeType
+            return@LaunchedEffect
+        }
         withContext(Dispatchers.IO) { sessionRepository.previewProbe(profile, item.path) }
             .onSuccess { probe ->
                 val mimeType = PreviewRouter.preferredMimeType(item.mimeType, probe.mimeType)
@@ -109,21 +132,54 @@ internal fun PreviewScreen(
             }
             .onFailure { error = it.message ?: "Unable to inspect preview" }
     }
-    LaunchedEffect(profile.id, item.path, kind, temporaryFile) {
-        if (kind == null || !requiresDownloadedFile(kind!!)) return@LaunchedEffect
-        val downloadResult = withContext(Dispatchers.IO) {
-            if (kind == PreviewKind.Image && PreviewRouter.isHeic(item.name)) {
-                sessionRepository.downloadPreviewImage(profile, item.path, temporaryFile)
-            } else {
+    LaunchedEffect(profile.id, item.path, kind, temporaryFile, cachedImageFile) {
+        val currentKind = kind ?: return@LaunchedEffect
+        if (!requiresDownloadedFile(currentKind)) return@LaunchedEffect
+        if (currentKind == PreviewKind.Image) {
+            if (cachedImageFile.isFile && cachedImageFile.length() > 0L) {
+                downloadedFile = cachedImageFile
+                withContext(Dispatchers.IO) { AppCacheManager.recordAccess(cachedImageFile) }
+                return@LaunchedEffect
+            }
+            val downloadResult = withContext(Dispatchers.IO) {
+                sessionRepository.downloadBigPreviewImage(profile, item.path, cachedImageFile)
+            }
+            downloadResult
+                .onSuccess {
+                    downloadedFile = it
+                    withContext(Dispatchers.IO) { AppCacheManager.recordPreviewImageWrite(context, it) }
+                }
+                .onFailure {
+                    cachedImageFile.delete()
+                    error = it.message ?: "Unable to download preview"
+                }
+        } else {
+            val downloadResult = withContext(Dispatchers.IO) {
                 sessionRepository.download(profile, item.path, temporaryFile)
             }
+            downloadResult
+                .onSuccess { downloadedFile = it }
+                .onFailure {
+                    temporaryFile.delete()
+                    error = it.message ?: "Unable to download preview"
+                }
         }
-        downloadResult
-            .onSuccess { downloadedFile = it }
-            .onFailure {
-                temporaryFile.delete()
-                error = it.message ?: "Unable to download preview"
+    }
+    // Prefetch adjacent images in the background so swiping is instantaneous
+    LaunchedEffect(profile.id, item.path, kind, downloadedFile, imageIndex, imageSiblings) {
+        if (kind != PreviewKind.Image || downloadedFile == null || imageIndex < 0) return@LaunchedEffect
+        withContext(Dispatchers.IO) {
+            listOfNotNull(
+                imageSiblings.getOrNull(imageIndex + 1),
+                imageSiblings.getOrNull(imageIndex - 1),
+            ).forEach { neighbor ->
+                val neighborFile = AppCacheManager.previewImageFile(context, profile.id, neighbor.path, neighbor.size)
+                if (!neighborFile.isFile || neighborFile.length() <= 0L) {
+                    sessionRepository.downloadBigPreviewImage(profile, neighbor.path, neighborFile)
+                        .onSuccess { AppCacheManager.recordPreviewImageWrite(context, it) }
+                }
             }
+        }
     }
     LaunchedEffect(profile.id, item.path, kind) {
         val activeDevice = CastSessionManager.activeDevice
