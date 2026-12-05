@@ -177,7 +177,7 @@ private fun PdfPage(document: PdfDocument, index: Int, onTap: (() -> Unit)? = nu
         bitmap?.let {
             DisposableEffect(it) {
                 unpublishedBitmap.clearIf(it)
-                onDispose { if (!it.isRecycled) it.recycle() }
+                onDispose { }
             }
             Image(it.asImageBitmap(), "PDF page ${index + 1}", modifier = Modifier.fillMaxWidth(), contentScale = ContentScale.FillWidth)
         } ?: error?.let { androidx.compose.material3.Text(it) } ?: CircularProgressIndicator()

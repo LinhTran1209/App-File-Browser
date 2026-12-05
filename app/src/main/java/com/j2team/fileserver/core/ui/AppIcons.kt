@@ -19,6 +19,7 @@ object AppIcons {
     @DrawableRes val Sync = R.drawable.ic_sync
     @DrawableRes val SortAscending = R.drawable.ic_sort_ascending
     @DrawableRes val SortDescending = R.drawable.ic_sort_descending
+    @DrawableRes val Search = R.drawable.ic_search
     @DrawableRes val File = R.drawable.ic_file
     @DrawableRes val Video = R.drawable.ic_video
     @DrawableRes val Audio = R.drawable.ic_audio

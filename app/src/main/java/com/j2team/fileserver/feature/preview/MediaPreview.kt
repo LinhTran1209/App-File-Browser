@@ -371,6 +371,7 @@ internal fun MediaPreview(
     var subtitlesEnabled by remember(profile.id, item.path) { mutableStateOf(true) }
     var subtitlePosition by rememberSaveable(profile.id, item.path) { mutableStateOf(SubtitlePosition.LOW) }
 
+    val defaultSubtitleName = stringResource(R.string.subtitles)
     // Auto-detect subtitles: first try server /api/video-subtitles, then fallback to sibling files
     LaunchedEffect(profile.id, item.path, mimeType) {
         if (mimeType?.startsWith("video/") == true) {
@@ -385,7 +386,7 @@ internal fun MediaPreview(
                             val list = mutableListOf<AppSubtitleTrack>()
                             for (i in 0 until subArray.length()) {
                                 val itemObj = subArray.getJSONObject(i)
-                                val name = itemObj.optString("name", "Phụ đề")
+                                val name = itemObj.optString("name", defaultSubtitleName)
                                 val type = itemObj.optString("type", "embedded")
                                 val url = itemObj.optString("url", "")
                                 val index = itemObj.optInt("index", i)
@@ -1080,7 +1081,7 @@ private fun MediaPlayerContent(
                                             DropdownMenuItem(
                                                 text = {
                                                     Text(
-                                                        text = "(Không có phụ đề)",
+                                                        text = stringResource(R.string.no_subtitles),
                                                         color = Color.Gray,
                                                         fontSize = 13.sp
                                                     )
@@ -1318,31 +1319,32 @@ private fun MediaPlayerContent(
                                     modifier = Modifier.size(36.dp)
                                 ) {
                                     FullscreenIcon(exit = fullscreen)
-                                    if (showCastDialog && profile != null && sessionRepository != null) {
-                                        val activeSubUrl = if (subtitlesEnabled && selectedSubtitle != null) {
-                                            selectedSubtitle.url.ifBlank {
-                                                if (selectedSubtitle.path.isNotBlank()) "/api/raw" + selectedSubtitle.path else ""
-                                            }
-                                        } else ""
-                                        CastDialog(
-                                            profile = profile,
-                                            sessionRepository = sessionRepository,
-                                            filePath = filePath,
-                                            subtitleUrl = activeSubUrl,
-                                            currentTimeSeconds = seekPositionMs / 1000.0,
-                                            isMediaFile = true,
-                                            onCastStarted = {
-                                                player.volume = 0f
-                                                if (!player.isPlaying) player.play()
-                                            },
-                                            onDismiss = { showCastDialog = false }
-                                        )
-                                    }
                                 }
                             }
                         }
                     }
                 }
+            }
+
+            if (showCastDialog && profile != null && sessionRepository != null) {
+                val activeSubUrl = if (subtitlesEnabled && selectedSubtitle != null) {
+                    selectedSubtitle.url.ifBlank {
+                        if (selectedSubtitle.path.isNotBlank()) "/api/raw" + selectedSubtitle.path else ""
+                    }
+                } else ""
+                CastDialog(
+                    profile = profile,
+                    sessionRepository = sessionRepository,
+                    filePath = filePath,
+                    subtitleUrl = activeSubUrl,
+                    currentTimeSeconds = seekPositionMs / 1000.0,
+                    isMediaFile = true,
+                    onCastStarted = {
+                        player.volume = 0f
+                        if (!player.isPlaying) player.play()
+                    },
+                    onDismiss = { showCastDialog = false }
+                )
             }
         }
     }

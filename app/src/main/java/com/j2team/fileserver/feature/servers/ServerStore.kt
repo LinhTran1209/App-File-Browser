@@ -21,7 +21,12 @@ class ServerStore(context: Context) {
     }
 
     fun save(profile: ServerProfile): ServerProfile {
-        val items = all().filterNot { it.id == profile.id } + profile
+        val current = all()
+        val items = if (current.any { it.id == profile.id }) {
+            current.map { if (it.id == profile.id) profile else it }
+        } else {
+            current + profile
+        }
         val json = JSONArray().apply { items.forEach { put(it.toJson()) } }
         prefs.edit().putString("items", json.toString()).apply()
         return profile

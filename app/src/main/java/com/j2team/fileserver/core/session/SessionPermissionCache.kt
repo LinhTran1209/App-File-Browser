@@ -23,4 +23,9 @@ internal class SessionPermissionCache {
         values.remove(profileId)
         locks.remove(profileId)
     }
+
+    fun clearAll() {
+        values.clear()
+        locks.clear()
+    }
 }

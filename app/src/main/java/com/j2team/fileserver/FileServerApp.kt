@@ -8,7 +8,6 @@ import com.j2team.fileserver.core.session.ProcessSecretStore
 import com.j2team.fileserver.core.session.SessionRepository
 import com.j2team.fileserver.feature.transfers.TransferStore
 import com.j2team.fileserver.feature.sync.SyncWorker
-import com.j2team.fileserver.feature.sync.FolderSyncService
 import com.j2team.fileserver.feature.sync.ServerIdentityStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -23,7 +22,6 @@ class FileServerApp : Application() {
         EncryptedSecretStore(applicationContext).clearAll()
         applicationScope.launch { AppCacheManager.cleanup(applicationContext) }
         SyncWorker.schedulePeriodic(this)
-        FolderSyncService.refresh(this)
     }
 
     /** Process-owned queue/session survive Activity recreation and share the global transfer runtime. */

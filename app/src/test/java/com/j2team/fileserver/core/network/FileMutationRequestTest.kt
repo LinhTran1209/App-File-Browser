@@ -378,6 +378,41 @@ class FileMutationRequestTest {
         }
     }
 
+    @Test
+    fun renameAndSearchWorkWithPatchAndNdjsonResponse() = runTest {
+        val methods = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {
+            createContext("/api/resources/") { exchange ->
+                methods += exchange.requestMethod
+                exchange.sendResponseHeaders(200, -1)
+                exchange.close()
+            }
+            createContext("/api/search/") { exchange ->
+                val ndjson = "\n{\"dir\":true,\"path\":\"Sub\"}\n{\"dir\":false,\"path\":\"Sub/movie.mkv\"}\n"
+                val bytes = ndjson.toByteArray(Charsets.UTF_8)
+                exchange.sendResponseHeaders(200, bytes.size.toLong())
+                exchange.responseBody.use { it.write(bytes) }
+            }
+            start()
+        }
+        try {
+            val client = FileBrowserClient()
+            val target = com.j2team.fileserver.core.model.RemoteResource("old.txt", "/Docs/old.txt", isDirectory = false, size = 10)
+            val renamed = client.rename(profile(server), "token", target, "new.txt")
+            assertTrue(renamed.exceptionOrNull()?.message, renamed.isSuccess)
+            assertEquals(listOf("PATCH"), methods)
+
+            val searched = client.searchResult(profile(server), "token", "/Docs", "movie").toResult().getOrThrow()
+            assertEquals(2, searched.size)
+            assertEquals("/Docs/Sub", searched[0].path)
+            assertTrue(searched[0].isDirectory)
+            assertEquals("movie.mkv", searched[1].name)
+            assertEquals("/Docs/Sub/movie.mkv", searched[1].path)
+        } finally {
+            server.stop(0)
+        }
+    }
+
     private fun profile(server: HttpServer) = ServerProfile(
         id = "test",
         displayName = "Test",

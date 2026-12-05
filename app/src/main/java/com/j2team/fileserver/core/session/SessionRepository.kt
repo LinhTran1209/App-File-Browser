@@ -24,6 +24,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.io.InputStream
@@ -37,7 +39,13 @@ class SessionRepository(
     private val identityStore: ServerIdentityStore? = null,
 ) {
     private val permissionCache = SessionPermissionCache()
+    private val renewLocks = ConcurrentHashMap<String, Mutex>()
     private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private class PermissionHttpException(
+        val code: Int,
+        override val cause: Throwable?,
+    ) : IOException(cause?.message ?: "Unable to load permissions ($code)", cause)
 
     fun isReachable(profile: ServerProfile): Boolean = transport.isReachable(profile)
     suspend fun open(profile: ServerProfile): Result<AuthenticatedSession> {
@@ -73,12 +81,18 @@ class SessionRepository(
     suspend fun <T> authenticated(
         profile: ServerProfile,
         call: suspend (String) -> ApiResult<T>,
-    ): Result<T> = SessionPolicy(object : SessionPolicy.TokenRefresher {
-        override suspend fun renew(): Result<String> = renew(profile)
-    }).execute(tokenStore[profile.id].orEmpty(), call)
+    ): Result<T> {
+        val initialToken = tokenStore[profile.id].orEmpty()
+        return SessionPolicy(object : SessionPolicy.TokenRefresher {
+            override suspend fun renew(): Result<String> = renew(profile, initialToken)
+        }).execute(initialToken, call)
+    }
 
     suspend fun list(profile: ServerProfile, path: String): Result<List<RemoteResource>> =
         authenticated(profile) { token -> transport.listResult(profile, token, path) }
+
+    suspend fun search(profile: ServerProfile, path: String, query: String): Result<List<RemoteResource>> =
+        authenticated(profile) { token -> transport.searchResult(profile, token, path, query) }
 
     suspend fun recursiveList(profile: ServerProfile, path: String): Result<Map<String, SyncEntry>> =
         authenticated(profile) { token -> transport.recursiveListResult(profile, token, path) }
@@ -280,11 +294,16 @@ class SessionRepository(
         val permissions = permissionCache.getOrLoad(profile.id) {
             val response = transport.currentPermissionsResult(profile, token)
             if (response.code !in 200..299) {
-                throw response.error ?: IOException("Unable to load permissions (${response.code})")
+                throw PermissionHttpException(
+                    response.code,
+                    response.error ?: IOException("Unable to load permissions (${response.code})"),
+                )
             }
             response.value ?: ResourcePermissions()
         }
         ApiResult(200, permissions)
+    } catch (error: PermissionHttpException) {
+        ApiResult(error.code, error = error.cause ?: error)
     } catch (error: Throwable) {
         ApiResult(-1, error = error)
     }
@@ -370,16 +389,24 @@ class SessionRepository(
             transport.listResult(profile, candidate, profile.basePath).map { candidate }
         }
 
-    private fun renew(profile: ServerProfile): Result<String> {
-        val credential = secretStore.get(profile.id)
-            ?: return Result.failure(LoginRequiredException())
-        return try {
-            transport.login(profile, credential.username, credential.password.concatToString())
-                .onSuccess { tokenStore[profile.id] = it }
-        } finally {
-            credential.password.fill('\u0000')
+    private suspend fun renew(profile: ServerProfile, rejectedToken: String? = null): Result<String> =
+        renewLocks.computeIfAbsent(profile.id) { Mutex() }.withLock {
+            val currentToken = tokenStore[profile.id].orEmpty()
+            if (!rejectedToken.isNullOrBlank() && currentToken.isNotBlank() && currentToken != rejectedToken) {
+                return@withLock Result.success(currentToken)
+            }
+            val credential = secretStore.get(profile.id)
+                ?: return@withLock Result.failure(LoginRequiredException())
+            try {
+                transport.login(profile, credential.username, credential.password.concatToString())
+                    .onSuccess {
+                        permissionCache.clear(profile.id)
+                        tokenStore[profile.id] = it
+                    }
+            } finally {
+                credential.password.fill('\u0000')
+            }
         }
-    }
 
     suspend fun comicManifest(profile: ServerProfile, remotePath: String): Result<ComicManifest> =
         authenticated(profile) { token -> transport.comicManifestResult(profile, token, remotePath) }
@@ -442,10 +469,14 @@ class SessionRepository(
     fun clear(profileId: String) {
         tokenStore.remove(profileId)
         secretStore.delete(profileId)
+        permissionCache.clear(profileId)
+        renewLocks.remove(profileId)
     }
 
     fun clearProcessSession() {
         tokenStore.clear()
         secretStore.clearAll()
+        permissionCache.clearAll()
+        renewLocks.clear()
     }
 }

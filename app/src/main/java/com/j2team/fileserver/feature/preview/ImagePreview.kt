@@ -143,7 +143,7 @@ internal fun ImagePreview(
         bitmap?.let { decoded ->
             DisposableEffect(decoded) {
                 unpublishedBitmap.compareAndSet(decoded, null)
-                onDispose { if (!decoded.isRecycled) decoded.recycle() }
+                onDispose { }
             }
             Image(
                 bitmap = decoded.asImageBitmap(),

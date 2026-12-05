@@ -25,7 +25,8 @@ class SyncEngine(
     private suspend fun synchronize(profile: ServerProfile, folderId: String): SyncFolder {
         var folder = store.find(folderId) ?: throw IOException("Sync folder no longer exists")
         if (!folder.enabled) return folder
-        folder = store.save(folder.copy(state = SyncState.Syncing, error = null))
+        folder = store.update(folder.id) { it.copy(state = SyncState.Syncing, error = null) }
+            ?: throw IOException("Sync folder no longer exists")
         try {
             val localRoot = DocumentFile.fromTreeUri(context, Uri.parse(folder.localTreeUri))
                 ?.takeIf { it.exists() && it.isDirectory } ?: throw IOException("Local folder is unavailable")
@@ -96,7 +97,10 @@ class SyncEngine(
                             remoteNow == null && localNow != null -> {
                                 val delta = localNow.size.coerceAtLeast(0L)
                                 if (!localNow.directory && delta > freeBytes) { storageFull = true; pendingLocalUploads += relative }
-                                else pushLocal(profile, folder.remotePath, localRoot, relative, localNow, remote)
+                                else {
+                                    pushLocal(profile, folder.remotePath, localRoot, relative, localNow, remote)
+                                    freeBytes = (freeBytes - delta).coerceAtLeast(0L)
+                                }
                             }
                             localNow?.directory == true && remoteNow?.directory == true -> Unit
                             localNow != null && remoteNow != null -> resolveConflict(profile, folder.remotePath, localRoot, relative, localNow, remoteNow, remote)
@@ -130,17 +134,21 @@ class SyncEngine(
             }
             baseline = SyncBaseline(scannedLocal, remote.toMap())
             store.saveBaseline(folder.id, baseline)
-            folder = store.save(folder.copy(
-                cursor = cursor,
-                lastSyncMillis = System.currentTimeMillis(),
-                lastFullScanMillis = fullScanMillis,
-                totalBytes = actualLocal.values.filterNot { it.directory }.sumOf { it.size },
-                state = if (storageFull) SyncState.StorageFull else SyncState.Idle,
-                error = if (storageFull) "Cloud storage is full" else null,
-            ))
+            folder = store.update(folder.id) { current ->
+                current.copy(
+                    cursor = cursor,
+                    lastSyncMillis = System.currentTimeMillis(),
+                    lastFullScanMillis = fullScanMillis,
+                    totalBytes = actualLocal.values.filterNot { it.directory }.sumOf { it.size },
+                    state = if (storageFull) SyncState.StorageFull else SyncState.Idle,
+                    error = if (storageFull) "Cloud storage is full" else null,
+                )
+            } ?: folder
             return folder
         } catch (error: Throwable) {
-            folder = store.save(folder.copy(state = SyncState.Error, error = error.message ?: error.toString()))
+            store.update(folder.id) { current ->
+                current.copy(state = SyncState.Error, error = error.message ?: error.toString())
+            }
             throw error
         }
     }
@@ -170,13 +178,18 @@ class SyncEngine(
         }
         ensureRemoteParents(profile, remoteRoot, relative, remote)
         val source = findLocal(localRoot, relative) ?: throw IOException("Local file disappeared: $relative")
-        val temporary = File.createTempFile("sync-upload-", ".part", context.cacheDir)
-        try {
-            context.contentResolver.openInputStream(source.uri)?.use { input -> temporary.outputStream().buffered().use(input::copyTo) }
-                ?: throw IOException("Unable to read local file: $relative")
-            repository.upload(profile, remotePath(remoteRoot, relative.substringBeforeLast('/', "")), temporary, relative.substringAfterLast('/')).getOrThrow()
-            remote[relative] = entry
-        } finally { temporary.delete() }
+        val totalBytes = source.length().takeIf { it >= 0L } ?: entry.size.coerceAtLeast(0L)
+        repository.uploadResumable(
+            profile = profile,
+            parent = remotePath(remoteRoot, relative.substringBeforeLast('/', "")),
+            name = relative.substringAfterLast('/'),
+            totalBytes = totalBytes,
+            openSource = {
+                context.contentResolver.openInputStream(source.uri)
+                    ?: throw IOException("Unable to read local file: $relative")
+            },
+        ).getOrThrow()
+        remote[relative] = entry
     }
 
     private suspend fun pullRemote(profile: ServerProfile, remoteRoot: String, localRoot: DocumentFile, relative: String, entry: SyncEntry, overrideName: String? = null) {
@@ -230,7 +243,10 @@ class SyncEngine(
     }
 
     private suspend fun deleteRemote(profile: ServerProfile, root: String, relative: String, remote: MutableMap<String, SyncEntry>) {
-        repository.delete(profile, listOf(remotePath(root, relative))).getOrThrow()
+        val result = repository.delete(profile, listOf(remotePath(root, relative)))
+        result.onFailure { error ->
+            if (!error.message.orEmpty().contains("(404)")) throw error
+        }
         removeTree(remote, relative)
     }
 

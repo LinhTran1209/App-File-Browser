@@ -5,6 +5,7 @@ import com.j2team.fileserver.core.model.RemoteResource
 import com.j2team.fileserver.core.model.ServerProfile
 import com.j2team.fileserver.core.network.FileBrowserClient
 import java.io.File
+import java.io.InputStream
 import java.io.OutputStream
 
 class SyncRemoteRepository(private val transport: FileBrowserClient, rawToken: String) {
@@ -27,6 +28,21 @@ class SyncRemoteRepository(private val transport: FileBrowserClient, rawToken: S
 
     suspend fun upload(profile: ServerProfile, parent: String, file: File, name: String): Result<String> =
         transport.upload(profile, token, parent, file, name)
+
+    suspend fun uploadResumable(
+        profile: ServerProfile,
+        parent: String,
+        name: String,
+        totalBytes: Long,
+        openSource: () -> InputStream,
+    ): Result<String> = transport.uploadResumable(
+        profile = profile,
+        token = token,
+        parentPath = parent,
+        remoteName = name,
+        totalBytes = totalBytes,
+        openSource = openSource,
+    )
 
     suspend fun download(profile: ServerProfile, path: String, openDestination: () -> OutputStream): Result<Unit> =
         transport.downloadToResult(profile, token, path, 0L, { openDestination() }).toResult()

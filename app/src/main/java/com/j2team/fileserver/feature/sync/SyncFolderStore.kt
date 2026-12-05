@@ -10,17 +10,19 @@ class SyncFolderStore(private val context: Context) {
     private val prefs = context.getSharedPreferences("sync_folders", Context.MODE_PRIVATE)
     private val identities = ServerIdentityStore(context)
 
-    fun all(): List<SyncFolder> = runCatching {
-        val array = JSONArray(prefs.getString("items", "[]"))
-        buildList { for (i in 0 until array.length()) add(folder(array.getJSONObject(i))) }
-    }.getOrDefault(emptyList())
+    fun all(): List<SyncFolder> = synchronized(storeLock) {
+        runCatching {
+            val array = JSONArray(prefs.getString("items", "[]"))
+            buildList { for (i in 0 until array.length()) add(folder(array.getJSONObject(i))) }
+        }.getOrDefault(emptyList())
+    }
 
     fun forProfile(profileId: String): List<SyncFolder> = all().filter { folder ->
         folder.profileId == profileId || identities.sameAccount(folder.profileId, profileId) ||
             folder.identityOrNull()?.let { it == identities.get(profileId) } == true
     }
 
-    fun migrateProfile(profileId: String, identity: ServerAccountIdentity) {
+    fun migrateProfile(profileId: String, identity: ServerAccountIdentity) = synchronized(storeLock) {
         val changed = all().map { folder ->
             if (folder.profileId == profileId && folder.identityOrNull() == null) folder.copy(serverId = identity.serverId, userId = identity.userId)
             else folder
@@ -35,32 +37,48 @@ class SyncFolderStore(private val context: Context) {
         return save(SyncFolder(UUID.randomUUID().toString(), profileId, identity?.serverId.orEmpty(), identity?.userId ?: 0, name, localTreeUri, localDisplayPath, remotePath))
     }
 
-    fun save(folder: SyncFolder): SyncFolder {
+    fun save(folder: SyncFolder): SyncFolder = synchronized(storeLock) {
         persist(all().filterNot { it.id == folder.id } + folder)
-        return folder
+        folder
     }
 
-    fun delete(id: String) {
+    fun update(id: String, transform: (SyncFolder) -> SyncFolder): SyncFolder? = synchronized(storeLock) {
+        val items = all()
+        val existing = items.firstOrNull { it.id == id } ?: return null
+        val updated = transform(existing)
+        persist(items.map { if (it.id == id) updated else it })
+        updated
+    }
+
+    fun delete(id: String) = synchronized(storeLock) {
         persist(all().filterNot { it.id == id })
         baselineFile(id).delete()
+        Unit
     }
 
-    fun baseline(id: String): SyncBaseline = runCatching {
-        val body = JSONObject(baselineFile(id).readText())
-        SyncBaseline(entries(body.optJSONArray("local")), entries(body.optJSONArray("remote")))
-    }.getOrDefault(SyncBaseline())
+    fun baseline(id: String): SyncBaseline = synchronized(storeLock) {
+        runCatching {
+            val body = JSONObject(baselineFile(id).readText())
+            SyncBaseline(entries(body.optJSONArray("local")), entries(body.optJSONArray("remote")))
+        }.getOrDefault(SyncBaseline())
+    }
 
-    fun saveBaseline(id: String, baseline: SyncBaseline) {
+    fun saveBaseline(id: String, baseline: SyncBaseline) = synchronized(storeLock) {
         val target = baselineFile(id)
         target.parentFile?.mkdirs()
         val temporary = File(target.parentFile, ".${target.name}.part")
         temporary.writeText(JSONObject().put("local", array(baseline.local)).put("remote", array(baseline.remote)).toString())
         if (target.exists()) target.delete()
         temporary.renameTo(target)
+        Unit
     }
 
     private fun persist(items: List<SyncFolder>) {
         prefs.edit().putString("items", JSONArray().apply { items.forEach { put(json(it)) } }.toString()).apply()
+    }
+
+    private companion object {
+        val storeLock = Any()
     }
 
     private fun baselineFile(id: String) = File(context.filesDir, "sync-baselines/$id.json")

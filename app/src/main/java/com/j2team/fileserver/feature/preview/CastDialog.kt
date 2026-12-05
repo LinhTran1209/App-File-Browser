@@ -45,11 +45,13 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import com.j2team.fileserver.R
 import com.j2team.fileserver.core.model.ServerProfile
 import com.j2team.fileserver.core.network.CastControlRequest
 import com.j2team.fileserver.core.network.CastDevice
@@ -263,7 +265,7 @@ internal fun CastButton(
         Box(contentAlignment = Alignment.Center) {
             Icon(
                 painter = painterResource(AppIcons.Cast),
-                contentDescription = "Truyền lên TV (Cast)",
+                contentDescription = stringResource(R.string.cast_to_tv),
                 tint = if (active) Color(0xFF42A5F5) else Color.White,
                 modifier = Modifier.size(22.dp)
             )
@@ -292,6 +294,9 @@ internal fun CastDialog(
     onDismiss: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
+    val scanFailedMessage = stringResource(R.string.cast_scan_failed)
+    val playFailedMessage = stringResource(R.string.cast_play_failed)
+    val playingPrefix = stringResource(R.string.cast_playing)
     var devices by remember { mutableStateOf(CastSessionManager.cachedDevices) }
     var loading by remember { mutableStateOf(devices.isEmpty()) }
     var actionBusy by remember { mutableStateOf(false) }
@@ -309,7 +314,7 @@ internal fun CastDialog(
                 loading = false
             }.onFailure { err ->
                 loading = false
-                errorMessage = err.localizedMessage ?: err.message ?: "Không thể quét thiết bị TV"
+                errorMessage = err.localizedMessage ?: err.message ?: scanFailedMessage
             }
         }
     }
@@ -355,7 +360,7 @@ internal fun CastDialog(
                             modifier = Modifier.size(20.dp)
                         )
                         Text(
-                            text = "Truyền tới thiết bị",
+                            text = stringResource(R.string.cast_to_device),
                             color = Color.White,
                             fontSize = 15.sp,
                             fontWeight = FontWeight.SemiBold,
@@ -441,7 +446,7 @@ internal fun CastDialog(
                                         )
                                     }
                                     Text(
-                                        text = formatDeviceSubtitle(activeDevice, prefix = "Đang phát"),
+                                        text = formatDeviceSubtitle(activeDevice, prefix = playingPrefix),
                                         color = Color(0xFF90CAF9),
                                         fontSize = 11.sp,
                                         maxLines = 1,
@@ -485,7 +490,7 @@ internal fun CastDialog(
                                     ) {
                                         MiniPlayPauseVectorIcon(isPaused = true, tint = Color.White)
                                         Spacer(modifier = Modifier.width(6.dp))
-                                        Text("Phát tệp này", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                        Text(stringResource(R.string.cast_play_this_file), color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                                     }
                                 } else if (isMediaFile) {
                                     Button(
@@ -505,7 +510,7 @@ internal fun CastDialog(
                                         MiniPlayPauseVectorIcon(isPaused = CastSessionManager.isPaused, tint = Color.White)
                                         Spacer(modifier = Modifier.width(6.dp))
                                         Text(
-                                            text = if (CastSessionManager.isPaused) "Tiếp tục" else "Tạm dừng",
+                                            text = stringResource(if (CastSessionManager.isPaused) R.string.cast_resume else R.string.cast_pause),
                                             color = Color.White,
                                             fontSize = 12.sp,
                                             fontWeight = FontWeight.SemiBold
@@ -530,7 +535,7 @@ internal fun CastDialog(
                                     MiniStopVectorIcon(tint = Color(0xFFFF8A80))
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Text(
-                                        text = "Ngắt kết nối",
+                                        text = stringResource(R.string.cast_disconnect),
                                         color = Color(0xFFFF8A80),
                                         fontSize = 12.sp,
                                         fontWeight = FontWeight.SemiBold
@@ -571,7 +576,7 @@ internal fun CastDialog(
                                 modifier = Modifier.size(28.dp)
                             )
                             Text(
-                                text = "Đang dò tìm TV trong mạng LAN...",
+                                text = stringResource(R.string.cast_scanning),
                                 color = Color(0xFFB0B8C8),
                                 fontSize = 13.sp
                             )
@@ -585,7 +590,7 @@ internal fun CastDialog(
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             Text(
-                                text = "Không tìm thấy TV nào bật Google Cast / DLNA trong mạng LAN.",
+                                text = stringResource(R.string.cast_no_devices),
                                 color = Color(0xFF9AA4B8),
                                 fontSize = 13.sp
                             )
@@ -594,13 +599,13 @@ internal fun CastDialog(
                                 colors = ButtonDefaults.buttonColors(containerColor = Color(0x262196F3)),
                                 shape = RoundedCornerShape(10.dp)
                             ) {
-                                Text("Quét lại", color = Color(0xFF64B5F6), fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                                Text(stringResource(R.string.cast_rescan), color = Color(0xFF64B5F6), fontSize = 13.sp, fontWeight = FontWeight.Bold)
                             }
                         }
                     } else if (otherDevices.isNotEmpty()) {
                         if (activeDevice != null) {
                             Text(
-                                text = "Chuyển sang thiết bị khác",
+                                text = stringResource(R.string.cast_switch_device),
                                 color = Color(0xFF8A94A6),
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Medium,
@@ -636,7 +641,7 @@ internal fun CastDialog(
                                                     onDismiss()
                                                 }.onFailure { err ->
                                                     actionBusy = false
-                                                    errorMessage = err.localizedMessage ?: err.message ?: "Không thể truyền lên TV"
+                                                    errorMessage = err.localizedMessage ?: err.message ?: playFailedMessage
                                                 }
                                             }
                                         }

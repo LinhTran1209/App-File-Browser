@@ -21,3 +21,5 @@ checksum-verification.txt
 
 /docs/superpowers/
 /.agents/
+__pycache__/
+*.py[cod]

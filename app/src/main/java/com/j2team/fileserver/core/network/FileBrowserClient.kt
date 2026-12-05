@@ -32,8 +32,12 @@ import java.time.Instant
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.EmptyCoroutineContext
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 
 data class PreviewProbe(val mimeType: String?, val sample: ByteArray)
 
@@ -104,6 +108,13 @@ internal class CancellableRequestOwner {
 }
 
 class FileBrowserClient {
+    private val patchClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .build()
+
     /** Downloads a remote resource to [destination] without buffering it in memory. */
     fun download(
         profile: ServerProfile,
@@ -121,33 +132,33 @@ class FileBrowserClient {
         onProgress: ((bytesRead: Long, totalBytes: Long) -> Unit)? = null,
     ): ApiResult<File> = try {
         require(remotePath.isNotBlank()) { "Remote path is required" }
-        val connection = open(rawUrl(profile, remotePath), "GET")
-        applyAuthorization(connection, token)
-        val code = connection.responseCode
-        if (code !in 200..299) return ApiResult(code, error = IOException("Download failed ($code)"))
+        withConnection(rawUrl(profile, remotePath), "GET", { applyAuthorization(this, token) }) { connection ->
+            val code = connection.responseCode
+            if (code !in 200..299) return@withConnection ApiResult(code, error = IOException("Download failed ($code)"))
 
-        destination.parentFile?.mkdirs()
-        val temporary = File(destination.parentFile ?: File("."), ".${destination.name}.part")
-        val total = connection.contentLengthLong
-        var copied = 0L
-        try {
-            connection.inputStream.use { input ->
-                temporary.outputStream().buffered().use { output ->
-                    val buffer = ByteArray(NETWORK_BUFFER_SIZE)
-                    while (true) {
-                        val count = input.read(buffer)
-                        if (count < 0) break
-                        output.write(buffer, 0, count)
-                        copied += count
-                        onProgress?.invoke(copied, total)
+            destination.parentFile?.mkdirs()
+            val temporary = File(destination.parentFile ?: File("."), ".${destination.name}.part")
+            val total = connection.contentLengthLong
+            var copied = 0L
+            try {
+                connection.inputStream.use { input ->
+                    temporary.outputStream().buffered().use { output ->
+                        val buffer = ByteArray(NETWORK_BUFFER_SIZE)
+                        while (true) {
+                            val count = input.read(buffer)
+                            if (count < 0) break
+                            output.write(buffer, 0, count)
+                            copied += count
+                            onProgress?.invoke(copied, total)
+                        }
                     }
                 }
+                if (destination.exists() && !destination.delete()) throw IOException("Unable to replace destination")
+                if (!temporary.renameTo(destination)) throw IOException("Unable to finalize download")
+                ApiResult(code, destination)
+            } finally {
+                if (temporary.exists()) temporary.delete()
             }
-            if (destination.exists() && !destination.delete()) throw IOException("Unable to replace destination")
-            if (!temporary.renameTo(destination)) throw IOException("Unable to finalize download")
-            ApiResult(code, destination)
-        } finally {
-            if (temporary.exists()) temporary.delete()
         }
     } catch (error: Throwable) {
         ApiResult(-1, error = error)
@@ -285,33 +296,41 @@ class FileBrowserClient {
         val destinationPath = parentPath.trimEnd('/') + "/" + remoteName
         // Folder retries may encounter a partially uploaded remote file. Replace it instead of
         // failing the whole batch with 409 Conflict.
-        val connection = open(apiUrl(profile, "/api/resources", destinationPath) + "?override=true", "POST").apply {
-            doOutput = true
-            readTimeout = 60_000
-            setRequestProperty("Content-Type", "application/octet-stream")
-            setRequestProperty("Accept", "application/json")
-            applyAuthorization(this, token)
-        }
-        val total = file.length()
-        connection.setFixedLengthStreamingMode(total)
-        connection.outputStream.use { output ->
-            FileInputStream(file).use { input ->
-                val buffer = ByteArray(NETWORK_BUFFER_SIZE)
-                var sent = 0L
-                while (true) {
-                    val count = input.read(buffer)
-                    if (count < 0) break
-                    output.write(buffer, 0, count)
-                    sent += count
-                    onProgress?.invoke(sent, total)
+        withConnection(
+            apiUrl(profile, "/api/resources", destinationPath) + "?override=true",
+            "POST",
+            {
+                doOutput = true
+                readTimeout = 60_000
+                setRequestProperty("Content-Type", "application/octet-stream")
+                setRequestProperty("Accept", "application/json")
+                applyAuthorization(this, token)
+            },
+        ) { connection ->
+            val total = file.length()
+            connection.setFixedLengthStreamingMode(total)
+            connection.outputStream.use { output ->
+                FileInputStream(file).use { input ->
+                    val buffer = ByteArray(NETWORK_BUFFER_SIZE)
+                    var sent = 0L
+                    while (true) {
+                        val count = input.read(buffer)
+                        if (count < 0) break
+                        output.write(buffer, 0, count)
+                        sent += count
+                        onProgress?.invoke(sent, total)
+                    }
                 }
             }
+            val code = connection.responseCode
+            val body = if (code in 200..299) {
+                readDecodedText(connection)
+            } else {
+                connection.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty()
+            }
+            require(code in 200..299) { "Upload failed ($code)" }
+            body
         }
-        val code = connection.responseCode
-        val stream = if (code in 200..299) connection.inputStream else connection.errorStream
-        val body = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
-        require(code in 200..299) { "Upload failed ($code)" }
-        body
     }
 
     /** Uploads through File Browser's TUS endpoint so a retry can continue at the server offset. */
@@ -423,12 +442,17 @@ class FileBrowserClient {
         require(path.isNotBlank() && path != "/") { "Directory path is required" }
         // File Browser distinguishes a directory from an empty file by the trailing slash.
         val directoryPath = path.trimEnd('/') + "/"
-        val connection = open(apiUrl(profile, "/api/resources", directoryPath), "POST").apply {
-            setRequestProperty("Accept", "application/json")
-            applyAuthorization(this, token)
+        withConnection(
+            apiUrl(profile, "/api/resources", directoryPath),
+            "POST",
+            {
+                setRequestProperty("Accept", "application/json")
+                applyAuthorization(this, token)
+            },
+        ) { connection ->
+            val code = connection.responseCode
+            require(code in 200..299) { requestError("Unable to create folder", code, connection) }
         }
-        val code = connection.responseCode
-        require(code in 200..299) { requestError("Unable to create folder", code, connection) }
     }
 
     /** Deletes resources one by one so an authorization rejection cannot delete later selections. */
@@ -436,12 +460,39 @@ class FileBrowserClient {
         require(paths.isNotEmpty()) { "At least one resource is required" }
         paths.forEach { path ->
             require(path.isNotBlank() && path != "/") { "Resource path is required" }
-            val connection = open(apiUrl(profile, "/api/resources", path), "DELETE").apply {
-                setRequestProperty("Accept", "application/json")
-                applyAuthorization(this, token)
+            withConnection(
+                apiUrl(profile, "/api/resources", path),
+                "DELETE",
+                {
+                    setRequestProperty("Accept", "application/json")
+                    applyAuthorization(this, token)
+                },
+            ) { connection ->
+                val code = connection.responseCode
+                require(code in 200..299) { requestError("Unable to delete resource", code, connection) }
             }
-            val code = connection.responseCode
-            require(code in 200..299) { requestError("Unable to delete resource", code, connection) }
+        }
+    }
+
+    private fun executePatch(url: String, token: String?, errorPrefix: String) {
+        val requestBuilder = Request.Builder()
+            .url(url)
+            .header("Accept", "application/json")
+            .patch(ByteArray(0).toRequestBody(null, 0, 0))
+        if (!token.isNullOrBlank()) {
+            if (token.startsWith(SYNC_TOKEN_PREFIX)) {
+                requestBuilder.header("X-Sync-Token", token.removePrefix(SYNC_TOKEN_PREFIX))
+            } else {
+                requestBuilder.header("X-Auth", token)
+            }
+        }
+        patchClient.newCall(requestBuilder.build()).execute().use { response ->
+            val code = response.code
+            if (code !in 200..299) {
+                val message = response.body?.string()?.trim().orEmpty()
+                val detail = if (message.isBlank()) "$errorPrefix ($code)" else "$errorPrefix ($code): $message"
+                throw IllegalArgumentException(detail)
+            }
         }
     }
 
@@ -459,12 +510,7 @@ class FileBrowserClient {
             val encodedDestination = java.net.URLEncoder.encode(destinationPath, Charsets.UTF_8.name()).replace("+", "%20")
             val url = apiUrl(profile, "/api/resources", sourcePath) +
                 "?action=rename&destination=$encodedDestination&override=false&rename=false"
-            val connection = open(url, "PATCH").apply {
-                setRequestProperty("Accept", "application/json")
-                if (!token.isNullOrBlank()) setRequestProperty("X-Auth", token)
-            }
-            val code = connection.responseCode
-            require(code in 200..299) { requestError("Unable to move resource", code, connection) }
+            executePatch(url, token, "Unable to move resource")
         }
     }
 
@@ -482,12 +528,7 @@ class FileBrowserClient {
             val encodedDestination = java.net.URLEncoder.encode(destinationPath, Charsets.UTF_8.name()).replace("+", "%20")
             val url = apiUrl(profile, "/api/resources", sourcePath) +
                 "?action=copy&destination=$encodedDestination&override=false&rename=false"
-            val connection = open(url, "PATCH").apply {
-                setRequestProperty("Accept", "application/json")
-                applyAuthorization(this, token)
-            }
-            val code = connection.responseCode
-            require(code in 200..299) { requestError("Unable to copy resource", code, connection) }
+            executePatch(url, token, "Unable to copy resource")
         }
     }
 
@@ -506,12 +547,7 @@ class FileBrowserClient {
         val encodedDestination = java.net.URLEncoder.encode(destinationPath, Charsets.UTF_8.name()).replace("+", "%20")
         val url = apiUrl(profile, "/api/resources", sourcePath) +
             "?action=rename&destination=$encodedDestination&override=false&rename=false"
-        val connection = open(url, "PATCH").apply {
-            setRequestProperty("Accept", "application/json")
-            applyAuthorization(this, token)
-        }
-        val code = connection.responseCode
-        require(code in 200..299) { requestError("Unable to rename resource", code, connection) }
+        executePatch(url, token, "Unable to rename resource")
     }
 
     fun thumbnailResult(
@@ -520,27 +556,39 @@ class FileBrowserClient {
         remotePath: String,
         destination: File,
     ): ApiResult<File> = try {
-        val connection = open(apiUrl(profile, "/api/preview/thumb", remotePath), "GET").apply { readTimeout = 25_000 }
-        if (!token.isNullOrBlank()) connection.setRequestProperty("X-Auth", token)
-        val code = connection.responseCode
-        if (code !in 200..299) return ApiResult(code, error = IOException("Thumbnail unavailable ($code)"))
-        destination.parentFile?.mkdirs()
-        connection.inputStream.use { input -> destination.outputStream().buffered().use(input::copyTo) }
-        ApiResult(code, destination)
+        withConnection(
+            apiUrl(profile, "/api/preview/thumb", remotePath),
+            "GET",
+            {
+                readTimeout = 25_000
+                applyAuthorization(this, token)
+            },
+        ) { connection ->
+            val code = connection.responseCode
+            if (code !in 200..299) return@withConnection ApiResult(code, error = IOException("Thumbnail unavailable ($code)"))
+            destination.parentFile?.mkdirs()
+            connection.inputStream.use { input -> destination.outputStream().buffered().use(input::copyTo) }
+            ApiResult(code, destination)
+        }
     } catch (error: Throwable) {
         ApiResult(-1, error = error)
     }
 
     fun login(profile: ServerProfile, username: String, password: String): Result<String> = runCatching {
-        val connection = open(profile.endpoint + "api/login", "POST").apply {
-            connectTimeout = 15_000
-            readTimeout = 20_000
-            setRequestProperty("Content-Type", "application/json")
-            doOutput = true
+        withConnection(
+            profile.endpoint + "api/login",
+            "POST",
+            {
+                connectTimeout = 15_000
+                readTimeout = 20_000
+                setRequestProperty("Content-Type", "application/json")
+                doOutput = true
+            },
+        ) { connection ->
+            connection.outputStream.use { it.write(JSONObject().put("username", username).put("password", password).toString().toByteArray()) }
+            require(connection.responseCode in 200..299) { "Login failed (${connection.responseCode})" }
+            readDecodedText(connection).trim('"', '\n', '\r', ' ')
         }
-        connection.outputStream.use { it.write(JSONObject().put("username", username).put("password", password).toString().toByteArray()) }
-        require(connection.responseCode in 200..299) { "Login failed (${connection.responseCode})" }
-        readDecodedText(connection).trim('"', '\n', '\r', ' ')
     }
 
     fun isReachable(profile: ServerProfile): Boolean = try {
@@ -551,7 +599,12 @@ class FileBrowserClient {
             instanceFollowRedirects = false
             useCaches = false
         }
-        connection.responseCode in 100..599
+        try {
+            connection.responseCode in 100..599
+        } finally {
+            runCatching { connection.errorStream?.close() }
+            connection.disconnect()
+        }
     } catch (_: Throwable) {
         false
     }
@@ -562,28 +615,80 @@ class FileBrowserClient {
     fun listResult(profile: ServerProfile, token: String? = null, path: String = "/"): ApiResult<List<RemoteResource>> =
         listWithPermissionsResult(profile, token, path).map { it.resources }
 
+    fun searchResult(
+        profile: ServerProfile,
+        token: String?,
+        path: String = "/",
+        query: String,
+    ): ApiResult<List<RemoteResource>> = try {
+        val trimmedQuery = query.trim()
+        if (trimmedQuery.isEmpty()) {
+            ApiResult(200, emptyList())
+        } else {
+            val encodedQuery = URLEncoder.encode(trimmedQuery, Charsets.UTF_8.name()).replace("+", "%20")
+            val url = apiUrl(profile, "/api/search", path) + "?query=$encodedQuery"
+            withConnection(
+                url,
+                "GET",
+                {
+                    readTimeout = 30_000
+                    applyAuthorization(this, token)
+                },
+            ) { connection ->
+                val code = connection.responseCode
+                if (code !in 200..299) return@withConnection ApiResult(code, error = IOException(requestError("Unable to search files", code, connection)))
+                val normalizedScope = path.trim().let { if (it.isEmpty() || it == "/") "" else "/" + it.trim('/') }
+                val body = readDecodedText(connection)
+                val results = buildList {
+                    for (rawLine in body.lineSequence()) {
+                        val line = rawLine.trim()
+                        if (line.isEmpty() || !line.startsWith("{")) continue
+                        val obj = runCatching { JSONObject(line) }.getOrNull() ?: continue
+                        val relative = obj.optString("path").trim().trimStart('/')
+                        if (relative.isEmpty()) continue
+                        val fullPath = "$normalizedScope/$relative"
+                        val name = relative.substringAfterLast('/')
+                        val isDir = obj.optBoolean("dir") || obj.optBoolean("isDir")
+                        add(
+                            RemoteResource(
+                                name = name,
+                                path = fullPath,
+                                isDirectory = isDir,
+                                size = obj.optLong("size", 0L),
+                            )
+                        )
+                        if (size >= 500) break
+                    }
+                }
+                ApiResult(code, results)
+            }
+        }
+    } catch (error: Throwable) {
+        ApiResult(-1, error = error)
+    }
+
     fun recursiveListResult(profile: ServerProfile, token: String?, rootPath: String): ApiResult<Map<String, SyncEntry>> = try {
         val root = "/" + rootPath.trim('/')
-        val connection = open(apiUrl(profile, "/api/resources/recursive", root), "GET")
-        applyAuthorization(connection, token)
-        val code = connection.responseCode
-        if (code !in 200..299) return ApiResult(code, error = IOException(requestError("Unable to scan sync folder", code, connection)))
-        val array = JSONArray(readDecodedText(connection))
-        val prefix = root.trimEnd('/') + "/"
-        ApiResult(code, buildMap {
-            for (index in 0 until array.length()) {
-                val item = array.getJSONObject(index)
-                val absolute = item.optString("path")
-                val relative = absolute.removePrefix(prefix).trim('/')
-                if (relative.isEmpty()) continue
-                put(relative, SyncEntry(
-                    relativePath = relative,
-                    directory = item.optBoolean("isDir"),
-                    size = item.optLong("size"),
-                    modified = parseTimeMillis(item.opt("modified")),
-                ))
-            }
-        })
+        withConnection(apiUrl(profile, "/api/resources/recursive", root), "GET", { applyAuthorization(this, token) }) { connection ->
+            val code = connection.responseCode
+            if (code !in 200..299) return@withConnection ApiResult(code, error = IOException(requestError("Unable to scan sync folder", code, connection)))
+            val array = JSONArray(readDecodedText(connection))
+            val prefix = root.trimEnd('/') + "/"
+            ApiResult(code, buildMap {
+                for (index in 0 until array.length()) {
+                    val item = array.getJSONObject(index)
+                    val absolute = item.optString("path")
+                    val relative = absolute.removePrefix(prefix).trim('/')
+                    if (relative.isEmpty()) continue
+                    put(relative, SyncEntry(
+                        relativePath = relative,
+                        directory = item.optBoolean("isDir"),
+                        size = item.optLong("size"),
+                        modified = parseTimeMillis(item.opt("modified")),
+                    ))
+                }
+            })
+        }
     } catch (error: Throwable) {
         ApiResult(-1, error = error)
     }
@@ -599,39 +704,44 @@ class FileBrowserClient {
         val encodedPath = URLEncoder.encode("/" + rootPath.trim('/'), Charsets.UTF_8.name()).replace("+", "%20")
         val clampedWait = waitSeconds.coerceIn(0, 30)
         val url = profile.endpoint.trimEnd('/') + "/api/sync/changes?cursor=${cursor.coerceAtLeast(0)}&path=$encodedPath&limit=500&wait=$clampedWait&bootstrap=$bootstrap"
-        val connection = open(url, "GET").apply {
-            readTimeout = maxOf(20_000, (clampedWait + 10) * 1_000)
-        }
-        applyAuthorization(connection, token)
-        val code = connection.responseCode
-        if (code !in 200..299) return ApiResult(code, error = IOException(requestError("Unable to read sync changes", code, connection)))
-        val body = JSONObject(readDecodedText(connection))
-        val changes = body.optJSONArray("changes") ?: JSONArray()
-        ApiResult(code, RemoteChangePage(
-            cursor = body.optLong("cursor", cursor),
-            reset = body.optBoolean("reset"),
-            changes = buildList {
-                for (index in 0 until changes.length()) changes.getJSONObject(index).let { item ->
-                    add(RemoteChange(
-                        id = item.optLong("id"), operation = item.optString("operation"), path = item.optString("path"),
-                        destination = item.optString("destination").takeIf(String::isNotBlank),
-                        directory = item.optBoolean("directory"), size = item.optLong("size"), modified = item.optLong("modified"),
-                    ))
-                }
+        withConnection(
+            url,
+            "GET",
+            {
+                readTimeout = maxOf(20_000, (clampedWait + 10) * 1_000)
+                applyAuthorization(this, token)
             },
-        ))
+        ) { connection ->
+            val code = connection.responseCode
+            if (code !in 200..299) return@withConnection ApiResult(code, error = IOException(requestError("Unable to read sync changes", code, connection)))
+            val body = JSONObject(readDecodedText(connection))
+            val changes = body.optJSONArray("changes") ?: JSONArray()
+            ApiResult(code, RemoteChangePage(
+                cursor = body.optLong("cursor", cursor),
+                reset = body.optBoolean("reset"),
+                changes = buildList {
+                    for (index in 0 until changes.length()) changes.getJSONObject(index).let { item ->
+                        add(RemoteChange(
+                            id = item.optLong("id"), operation = item.optString("operation"), path = item.optString("path"),
+                            destination = item.optString("destination").takeIf(String::isNotBlank),
+                            directory = item.optBoolean("directory"), size = item.optLong("size"), modified = item.optLong("modified"),
+                        ))
+                    }
+                },
+            ))
+        }
     } catch (error: Throwable) {
         ApiResult(-1, error = error)
     }
 
     fun syncIdentityResult(profile: ServerProfile, token: String?): ApiResult<ServerAccountIdentity> = try {
-        val connection = open(profile.endpoint.trimEnd('/') + "/api/sync/identity", "GET")
-        applyAuthorization(connection, token)
-        val code = connection.responseCode
-        if (code !in 200..299) ApiResult(code, error = IOException(requestError("Unable to identify server", code, connection)))
-        else {
-            val json = JSONObject(readDecodedText(connection))
-            ApiResult(code, ServerAccountIdentity(json.getString("serverId"), json.getLong("userId")))
+        withConnection(profile.endpoint.trimEnd('/') + "/api/sync/identity", "GET", { applyAuthorization(this, token) }) { connection ->
+            val code = connection.responseCode
+            if (code !in 200..299) ApiResult(code, error = IOException(requestError("Unable to identify server", code, connection)))
+            else {
+                val json = JSONObject(readDecodedText(connection))
+                ApiResult(code, ServerAccountIdentity(json.getString("serverId"), json.getLong("userId")))
+            }
         }
     } catch (error: Throwable) { ApiResult(-1, error = error) }
 
@@ -642,12 +752,12 @@ class FileBrowserClient {
     }
 
     fun diskUsageResult(profile: ServerProfile, token: String? = null, path: String = "/"): ApiResult<DiskUsage> = try {
-        val connection = open(apiUrl(profile, "/api/usage", path), "GET")
-        applyAuthorization(connection, token)
-        val code = connection.responseCode
-        if (code !in 200..299) return ApiResult(code, error = IOException(requestError("Unable to load disk usage", code, connection)))
-        val body = JSONObject(readDecodedText(connection))
-        ApiResult(code, DiskUsage(total = body.optLong("total").coerceAtLeast(0L), used = body.optLong("used").coerceAtLeast(0L)))
+        withConnection(apiUrl(profile, "/api/usage", path), "GET", { applyAuthorization(this, token) }) { connection ->
+            val code = connection.responseCode
+            if (code !in 200..299) return@withConnection ApiResult(code, error = IOException(requestError("Unable to load disk usage", code, connection)))
+            val body = JSONObject(readDecodedText(connection))
+            ApiResult(code, DiskUsage(total = body.optLong("total").coerceAtLeast(0L), used = body.optLong("used").coerceAtLeast(0L)))
+        }
     } catch (error: Throwable) {
         ApiResult(-1, error = error)
     }
@@ -659,24 +769,28 @@ class FileBrowserClient {
         destination: File,
     ): ApiResult<File> = try {
         val encodedPath = URLEncoder.encode(remotePath, Charsets.UTF_8.name()).replace("+", "%20")
-        val connection = open(profile.endpoint.trimEnd('/') + "/api/video-thumbnail?path=$encodedPath", "GET")
-        if (!token.isNullOrBlank()) connection.setRequestProperty("X-Auth", token)
-        val code = connection.responseCode
-        if (code !in 200..299) {
-            return ApiResult(code, error = IOException(requestError("Video thumbnail unavailable", code, connection)))
-        }
-        destination.parentFile?.mkdirs()
-        val temporary = File(destination.parentFile, ".${destination.name}.part")
-        try {
-            connection.inputStream.use { input ->
-                temporary.outputStream().buffered().use(input::copyTo)
+        withConnection(
+            profile.endpoint.trimEnd('/') + "/api/video-thumbnail?path=$encodedPath",
+            "GET",
+            { applyAuthorization(this, token) },
+        ) { connection ->
+            val code = connection.responseCode
+            if (code !in 200..299) {
+                return@withConnection ApiResult(code, error = IOException(requestError("Video thumbnail unavailable", code, connection)))
             }
-            check(temporary.length() > 0L) { "Empty video thumbnail" }
-            if (destination.exists() && !destination.delete()) throw IOException("Unable to replace video thumbnail")
-            check(temporary.renameTo(destination)) { "Unable to publish video thumbnail" }
-            ApiResult(code, destination)
-        } finally {
-            temporary.delete()
+            destination.parentFile?.mkdirs()
+            val temporary = File(destination.parentFile, ".${destination.name}.part")
+            try {
+                connection.inputStream.use { input ->
+                    temporary.outputStream().buffered().use(input::copyTo)
+                }
+                check(temporary.length() > 0L) { "Empty video thumbnail" }
+                if (destination.exists() && !destination.delete()) throw IOException("Unable to replace video thumbnail")
+                check(temporary.renameTo(destination)) { "Unable to publish video thumbnail" }
+                ApiResult(code, destination)
+            } finally {
+                temporary.delete()
+            }
         }
     } catch (error: Throwable) {
         ApiResult(-1, error = error)
@@ -699,14 +813,14 @@ class FileBrowserClient {
     }
 
     fun sharesResult(profile: ServerProfile, token: String? = null, path: String): ApiResult<List<ShareLink>> = try {
-        val connection = open(apiUrl(profile, "/api/share", path), "GET")
-        if (!token.isNullOrBlank()) connection.setRequestProperty("X-Auth", token)
-        val code = connection.responseCode
-        if (code !in 200..299) return ApiResult(code, error = IOException(requestError("Unable to load shares", code, connection)))
-        val array = JSONArray(readDecodedText(connection))
-        ApiResult(code, buildList {
-            for (index in 0 until array.length()) add(shareLinkOf(array.getJSONObject(index)))
-        })
+        withConnection(apiUrl(profile, "/api/share", path), "GET", { applyAuthorization(this, token) }) { connection ->
+            val code = connection.responseCode
+            if (code !in 200..299) return@withConnection ApiResult(code, error = IOException(requestError("Unable to load shares", code, connection)))
+            val array = JSONArray(readDecodedText(connection))
+            ApiResult(code, buildList {
+                for (index in 0 until array.length()) add(shareLinkOf(array.getJSONObject(index)))
+            })
+        }
     } catch (error: Throwable) {
         ApiResult(-1, error = error)
     }
@@ -720,34 +834,39 @@ class FileBrowserClient {
         password: String,
     ): ApiResult<ShareLink> = try {
         require(duration > 0) { "Share duration must be positive" }
-        val connection = open(apiUrl(profile, "/api/share", path), "POST").apply {
-            doOutput = true
-            setRequestProperty("Content-Type", "application/json")
-            setRequestProperty("Accept", "application/json")
-            applyAuthorization(this, token)
+        withConnection(
+            apiUrl(profile, "/api/share", path),
+            "POST",
+            {
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+                setRequestProperty("Accept", "application/json")
+                applyAuthorization(this, token)
+            },
+        ) { connection ->
+            val payload = JSONObject()
+                .put("password", password)
+                .put("expires", duration.toString())
+                .put("unit", unit.apiValue)
+                .toString()
+                .toByteArray(Charsets.UTF_8)
+            connection.outputStream.use { it.write(payload) }
+            val code = connection.responseCode
+            if (code !in 200..299) return@withConnection ApiResult(code, error = IOException(requestError("Unable to create share", code, connection)))
+            val body = JSONObject(readDecodedText(connection))
+            ApiResult(code, shareLinkOf(body))
         }
-        val payload = JSONObject()
-            .put("password", password)
-            .put("expires", duration.toString())
-            .put("unit", unit.apiValue)
-            .toString()
-            .toByteArray(Charsets.UTF_8)
-        connection.outputStream.use { it.write(payload) }
-        val code = connection.responseCode
-        if (code !in 200..299) return ApiResult(code, error = IOException(requestError("Unable to create share", code, connection)))
-        val body = JSONObject(readDecodedText(connection))
-        ApiResult(code, shareLinkOf(body))
     } catch (error: Throwable) {
         ApiResult(-1, error = error)
     }
 
     fun deleteShareResult(profile: ServerProfile, token: String? = null, hash: String): ApiResult<Unit> = try {
         require(hash.isNotBlank()) { "Share hash is required" }
-        val connection = open(apiUrl(profile, "/api/share", "/$hash"), "DELETE")
-        if (!token.isNullOrBlank()) connection.setRequestProperty("X-Auth", token)
-        val code = connection.responseCode
-        if (code !in 200..299) ApiResult(code, error = IOException(requestError("Unable to delete share", code, connection)))
-        else ApiResult(code, Unit)
+        withConnection(apiUrl(profile, "/api/share", "/$hash"), "DELETE", { applyAuthorization(this, token) }) { connection ->
+            val code = connection.responseCode
+            if (code !in 200..299) ApiResult(code, error = IOException(requestError("Unable to delete share", code, connection)))
+            else ApiResult(code, Unit)
+        }
     } catch (error: Throwable) {
         ApiResult(-1, error = error)
     }
@@ -756,21 +875,21 @@ class FileBrowserClient {
     fun currentPermissionsResult(profile: ServerProfile, token: String?): ApiResult<ResourcePermissions> = try {
         tokenPermissions(token)?.let { return ApiResult(200, it) }
         val userId = currentUserId(token) ?: return ApiResult(-1, error = IOException("Unable to identify the authenticated user"))
-        val connection = open(profile.endpoint.trimEnd('/') + "/api/users/$userId", "GET")
-        if (!token.isNullOrBlank()) connection.setRequestProperty("X-Auth", token)
-        val code = connection.responseCode
-        if (code !in 200..299) return ApiResult(code, error = IOException("Unable to load permissions ($code)"))
-        val response = readDecodedText(connection)
-        val permissions = permissionObject(response).orEmpty()
-        ApiResult(code, ResourcePermissions(
-            canDownload = permissionEnabled(permissions, "download"),
-            // File Browser v2 uses create permission for both folder creation and multipart upload.
-            canUpload = permissionEnabled(permissions, "create"),
-            canCreate = permissionEnabled(permissions, "create"),
-            canDelete = permissionEnabled(permissions, "delete"),
-            canRename = permissionEnabled(permissions, "rename"),
-            canShare = permissionEnabled(permissions, "share"),
-        ))
+        withConnection(profile.endpoint.trimEnd('/') + "/api/users/$userId", "GET", { applyAuthorization(this, token) }) { connection ->
+            val code = connection.responseCode
+            if (code !in 200..299) return@withConnection ApiResult(code, error = IOException("Unable to load permissions ($code)"))
+            val response = readDecodedText(connection)
+            val permissions = permissionObject(response).orEmpty()
+            ApiResult(code, ResourcePermissions(
+                canDownload = permissionEnabled(permissions, "download"),
+                // File Browser v2 uses create permission for both folder creation and multipart upload.
+                canUpload = permissionEnabled(permissions, "create"),
+                canCreate = permissionEnabled(permissions, "create"),
+                canDelete = permissionEnabled(permissions, "delete"),
+                canRename = permissionEnabled(permissions, "rename"),
+                canShare = permissionEnabled(permissions, "share"),
+            ))
+        }
     } catch (error: Throwable) {
         ApiResult(-1, error = error)
     }
@@ -791,27 +910,27 @@ class FileBrowserClient {
 
     fun listWithPermissionsResult(profile: ServerProfile, token: String? = null, path: String = "/"): ApiResult<ResourceListing> = try {
         val url = apiUrl(profile, "/api/resources", path)
-        val connection = open(url, "GET")
-        if (!token.isNullOrBlank()) connection.setRequestProperty("X-Auth", token)
-        val code = connection.responseCode
-        if (code !in 200..299) return ApiResult(code, error = IOException("Unable to list files ($code)"))
-        val body = readDecodedText(connection)
-        val response = body.takeUnless { it.trimStart().startsWith("[") }?.let(::JSONObject)
-        val responsePermissions = response?.let(::permissionsOf) ?: ResourcePermissions()
-        val array = if (response == null) JSONArray(body) else response.optJSONArray("items") ?: JSONArray()
-        ApiResult(code, ResourceListing(buildList {
-            for (index in 0 until array.length()) {
-                val item = array.getJSONObject(index)
-                add(RemoteResource(
-                    name = item.optString("name"),
-                    path = item.optString("path", path),
-                    isDirectory = directoryOf(item),
-                    size = item.optLong("size"),
-                    mimeType = item.optString("mimeType").ifBlank { item.optString("mime") }.takeIf { it.isNotBlank() },
-                    permissions = permissionsOf(item, responsePermissions),
-                ))
-            }
-        }, responsePermissions))
+        withConnection(url, "GET", { applyAuthorization(this, token) }) { connection ->
+            val code = connection.responseCode
+            if (code !in 200..299) return@withConnection ApiResult(code, error = IOException("Unable to list files ($code)"))
+            val body = readDecodedText(connection)
+            val response = body.takeUnless { it.trimStart().startsWith("[") }?.let(::JSONObject)
+            val responsePermissions = response?.let(::permissionsOf) ?: ResourcePermissions()
+            val array = if (response == null) JSONArray(body) else response.optJSONArray("items") ?: JSONArray()
+            ApiResult(code, ResourceListing(buildList {
+                for (index in 0 until array.length()) {
+                    val item = array.getJSONObject(index)
+                    add(RemoteResource(
+                        name = item.optString("name"),
+                        path = item.optString("path", path),
+                        isDirectory = directoryOf(item),
+                        size = item.optLong("size"),
+                        mimeType = item.optString("mimeType").ifBlank { item.optString("mime") }.takeIf { it.isNotBlank() },
+                        permissions = permissionsOf(item, responsePermissions),
+                    ))
+                }
+            }, responsePermissions))
+        }
     } catch (error: Throwable) {
         ApiResult(-1, error = error)
     }
@@ -843,20 +962,20 @@ class FileBrowserClient {
         remotePath: String,
         maxBytes: Int = 1_000_000,
     ): ApiResult<String> = try {
-        val connection = open(rawUrl(profile, remotePath), "GET")
-        if (!token.isNullOrBlank()) connection.setRequestProperty("X-Auth", token)
-        val code = connection.responseCode
-        if (code !in 200..299) return ApiResult(code, error = IOException("Unable to open file ($code)"))
-        connection.inputStream.buffered().use { input ->
-            val output = ByteArrayOutputStream()
-            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
-            while (output.size() <= maxBytes) {
-                val count = input.read(buffer, 0, minOf(buffer.size, maxBytes + 1 - output.size()))
-                if (count < 0) break
-                output.write(buffer, 0, count)
+        withConnection(rawUrl(profile, remotePath), "GET", { applyAuthorization(this, token) }) { connection ->
+            val code = connection.responseCode
+            if (code !in 200..299) return@withConnection ApiResult(code, error = IOException("Unable to open file ($code)"))
+            connection.inputStream.buffered().use { input ->
+                val output = ByteArrayOutputStream()
+                val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                while (output.size() <= maxBytes) {
+                    val count = input.read(buffer, 0, minOf(buffer.size, maxBytes + 1 - output.size()))
+                    if (count < 0) break
+                    output.write(buffer, 0, count)
+                }
+                require(output.size() <= maxBytes) { "Text file is too large to preview" }
+                ApiResult(code, output.toString(Charsets.UTF_8.name()))
             }
-            require(output.size() <= maxBytes) { "Text file is too large to preview" }
-            ApiResult(code, output.toString(Charsets.UTF_8.name()))
         }
     } catch (error: Throwable) {
         ApiResult(-1, error = error)
@@ -868,6 +987,21 @@ class FileBrowserClient {
         readTimeout = 20_000
         useCaches = false
         instanceFollowRedirects = false
+    }
+
+    private inline fun <T> withConnection(
+        url: String,
+        method: String,
+        configure: HttpURLConnection.() -> Unit = {},
+        block: (HttpURLConnection) -> T,
+    ): T {
+        val connection = open(url, method).apply(configure)
+        return try {
+            block(connection)
+        } finally {
+            runCatching { connection.errorStream?.close() }
+            connection.disconnect()
+        }
     }
 
     private fun readDecodedText(connection: HttpURLConnection): String {
@@ -890,23 +1024,32 @@ class FileBrowserClient {
     }
 
     fun createSyncTokenResult(profile: ServerProfile, token: String?, path: String): ApiResult<String> = try {
-        val connection = open(profile.endpoint.trimEnd('/') + "/api/sync/token", "POST").apply {
-            doOutput = true
-            setRequestProperty("Content-Type", "application/json")
-            setRequestProperty("Accept", "application/json")
-            applyAuthorization(this, token)
+        withConnection(
+            profile.endpoint.trimEnd('/') + "/api/sync/token",
+            "POST",
+            {
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+                setRequestProperty("Accept", "application/json")
+                applyAuthorization(this, token)
+            },
+        ) { connection ->
+            connection.outputStream.use { output -> output.write(JSONObject().put("path", path).toString().toByteArray()) }
+            val code = connection.responseCode
+            if (code !in 200..299) ApiResult(code, error = IOException(requestError("Unable to authorize background sync", code, connection)))
+            else ApiResult(code, JSONObject(readDecodedText(connection)).getString("token"))
         }
-        connection.outputStream.use { output -> output.write(JSONObject().put("path", path).toString().toByteArray()) }
-        val code = connection.responseCode
-        if (code !in 200..299) ApiResult(code, error = IOException(requestError("Unable to authorize background sync", code, connection)))
-        else ApiResult(code, JSONObject(readDecodedText(connection)).getString("token"))
     } catch (error: Throwable) { ApiResult(-1, error = error) }
 
     fun revokeSyncTokenResult(profile: ServerProfile, token: String): ApiResult<Unit> = try {
-        val connection = open(profile.endpoint.trimEnd('/') + "/api/sync/token", "DELETE")
-        applyAuthorization(connection, SYNC_TOKEN_PREFIX + token)
-        val code = connection.responseCode
-        if (code !in 200..299) ApiResult(code, error = IOException("Unable to revoke sync token ($code)")) else ApiResult(code, Unit)
+        withConnection(
+            profile.endpoint.trimEnd('/') + "/api/sync/token",
+            "DELETE",
+            { applyAuthorization(this, SYNC_TOKEN_PREFIX + token) },
+        ) { connection ->
+            val code = connection.responseCode
+            if (code !in 200..299) ApiResult(code, error = IOException("Unable to revoke sync token ($code)")) else ApiResult(code, Unit)
+        }
     } catch (error: Throwable) { ApiResult(-1, error = error) }
 
     fun fetchVideoSubtitlesResult(
@@ -917,27 +1060,36 @@ class FileBrowserClient {
         val cleanPath = remotePath.trim().let { if (it.startsWith("/")) it else "/$it" }
         val encodedPath = java.net.URLEncoder.encode(cleanPath, Charsets.UTF_8.name()).replace("+", "%20")
         val url = profile.endpoint.trimEnd('/') + "/api/video-subtitles?path=" + encodedPath
-        val connection = open(url, "GET")
-        applyAuthorization(connection, token)
-        connection.connectTimeout = 8_000
-        connection.readTimeout = 8_000
-        val code = connection.responseCode
-        if (code !in 200..299) {
-            val fallbackUrl = apiUrl(profile, "/api/video-subtitles", remotePath)
-            val fbConn = open(fallbackUrl, "GET")
-            applyAuthorization(fbConn, token)
-            fbConn.connectTimeout = 8_000
-            fbConn.readTimeout = 8_000
-            val fbCode = fbConn.responseCode
-            if (fbCode in 200..299) {
-                val body = readDecodedText(fbConn)
-                ApiResult(fbCode, body)
-            } else {
-                ApiResult(code, error = IOException("Unable to fetch video subtitles ($code)"))
-            }
+        val primary = withConnection(
+            url,
+            "GET",
+            {
+                applyAuthorization(this, token)
+                connectTimeout = 8_000
+                readTimeout = 8_000
+            },
+        ) { connection ->
+            val code = connection.responseCode
+            if (code in 200..299) ApiResult(code, readDecodedText(connection))
+            else ApiResult<String>(code, error = IOException("Unable to fetch video subtitles ($code)"))
+        }
+        if (primary.code in 200..299) {
+            primary
         } else {
-            val body = readDecodedText(connection)
-            ApiResult(code, body)
+            val fallbackUrl = apiUrl(profile, "/api/video-subtitles", remotePath)
+            withConnection(
+                fallbackUrl,
+                "GET",
+                {
+                    applyAuthorization(this, token)
+                    connectTimeout = 8_000
+                    readTimeout = 8_000
+                },
+            ) { fbConn ->
+                val fbCode = fbConn.responseCode
+                if (fbCode in 200..299) ApiResult(fbCode, readDecodedText(fbConn))
+                else primary
+            }
         }
     } catch (error: Throwable) {
         ApiResult(-1, error = error)
@@ -954,16 +1106,21 @@ class FileBrowserClient {
             profile.endpoint.trimEnd('/') + "/" + urlPathOrFull.trimStart('/')
         }
         val safeUrl = encodeUrlSafely(fullUrl)
-        val connection = open(safeUrl, "GET")
-        applyAuthorization(connection, token)
-        connection.connectTimeout = 10_000
-        connection.readTimeout = 90_000
-        val code = connection.responseCode
-        if (code !in 200..299) {
-            ApiResult(code, error = IOException("Unable to fetch content ($code)"))
-        } else {
-            val body = readDecodedText(connection)
-            ApiResult(code, body)
+        withConnection(
+            safeUrl,
+            "GET",
+            {
+                applyAuthorization(this, token)
+                connectTimeout = 10_000
+                readTimeout = 90_000
+            },
+        ) { connection ->
+            val code = connection.responseCode
+            if (code !in 200..299) {
+                ApiResult(code, error = IOException("Unable to fetch content ($code)"))
+            } else {
+                ApiResult(code, readDecodedText(connection))
+            }
         }
     } catch (error: Throwable) {
         ApiResult(-1, error = error)
@@ -1018,24 +1175,24 @@ class FileBrowserClient {
     }
 
     fun usersResult(profile: ServerProfile, token: String?): ApiResult<List<ServerUser>> = try {
-        val connection = open(profile.endpoint.trimEnd('/') + "/api/users", "GET")
-        if (!token.isNullOrBlank()) connection.setRequestProperty("X-Auth", token)
-        val code = connection.responseCode
-        if (code !in 200..299) return ApiResult(code, error = IOException(requestError("Unable to load users", code, connection)))
-        val array = JSONArray(readDecodedText(connection))
-        ApiResult(code, buildList {
-            for (index in 0 until array.length()) add(ServerStorageCodec.user(array.getJSONObject(index)))
-        })
+        withConnection(profile.endpoint.trimEnd('/') + "/api/users", "GET", { applyAuthorization(this, token) }) { connection ->
+            val code = connection.responseCode
+            if (code !in 200..299) return@withConnection ApiResult(code, error = IOException(requestError("Unable to load users", code, connection)))
+            val array = JSONArray(readDecodedText(connection))
+            ApiResult(code, buildList {
+                for (index in 0 until array.length()) add(ServerStorageCodec.user(array.getJSONObject(index)))
+            })
+        }
     } catch (error: Throwable) {
         ApiResult(-1, error = error)
     }
 
     fun userResult(profile: ServerProfile, token: String?, id: Long): ApiResult<ServerUser> = try {
-        val connection = open(profile.endpoint.trimEnd('/') + "/api/users/$id", "GET")
-        if (!token.isNullOrBlank()) connection.setRequestProperty("X-Auth", token)
-        val code = connection.responseCode
-        if (code !in 200..299) return ApiResult(code, error = IOException(requestError("Unable to load user", code, connection)))
-        ApiResult(code, ServerStorageCodec.user(JSONObject(readDecodedText(connection))))
+        withConnection(profile.endpoint.trimEnd('/') + "/api/users/$id", "GET", { applyAuthorization(this, token) }) { connection ->
+            val code = connection.responseCode
+            if (code !in 200..299) return@withConnection ApiResult(code, error = IOException(requestError("Unable to load user", code, connection)))
+            ApiResult(code, ServerStorageCodec.user(JSONObject(readDecodedText(connection))))
+        }
     } catch (error: Throwable) {
         ApiResult(-1, error = error)
     }
@@ -1174,12 +1331,12 @@ class FileBrowserClient {
     }
 
     fun allSharesResult(profile: ServerProfile, token: String?): ApiResult<List<ShareLink>> = try {
-        val connection = open(profile.endpoint.trimEnd('/') + "/api/shares", "GET")
-        if (!token.isNullOrBlank()) connection.setRequestProperty("X-Auth", token)
-        val code = connection.responseCode
-        if (code !in 200..299) return ApiResult(code, error = IOException(requestError("Unable to load shares", code, connection)))
-        val array = JSONArray(readDecodedText(connection))
-        ApiResult(code, buildList { for (index in 0 until array.length()) add(shareLinkOf(array.getJSONObject(index))) })
+        withConnection(profile.endpoint.trimEnd('/') + "/api/shares", "GET", { applyAuthorization(this, token) }) { connection ->
+            val code = connection.responseCode
+            if (code !in 200..299) return@withConnection ApiResult(code, error = IOException(requestError("Unable to load shares", code, connection)))
+            val array = JSONArray(readDecodedText(connection))
+            ApiResult(code, buildList { for (index in 0 until array.length()) add(shareLinkOf(array.getJSONObject(index))) })
+        }
     } catch (error: Throwable) {
         ApiResult(-1, error = error)
     }
@@ -1221,24 +1378,29 @@ class FileBrowserClient {
         body: JSONObject? = null,
         actorPassword: String = "",
     ): ApiResult<String> = try {
-        val connection = open(profile.endpoint.trimEnd('/') + path, method).apply {
-            setRequestProperty("Accept", "application/json")
-            applyAuthorization(this, token)
-            if (actorPassword.isNotBlank()) {
-                setRequestProperty(
-                    "X-Password",
-                    URLEncoder.encode(actorPassword, Charsets.UTF_8.name()).replace("+", "%20"),
-                )
-            }
-            if (body != null) {
-                doOutput = true
-                setRequestProperty("Content-Type", "application/json")
-            }
+        withConnection(
+            profile.endpoint.trimEnd('/') + path,
+            method,
+            {
+                setRequestProperty("Accept", "application/json")
+                applyAuthorization(this, token)
+                if (actorPassword.isNotBlank()) {
+                    setRequestProperty(
+                        "X-Password",
+                        URLEncoder.encode(actorPassword, Charsets.UTF_8.name()).replace("+", "%20"),
+                    )
+                }
+                if (body != null) {
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json")
+                }
+            },
+        ) { connection ->
+            if (body != null) connection.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+            val code = connection.responseCode
+            if (code !in 200..299) ApiResult(code, error = IOException(requestError("Request failed", code, connection)))
+            else ApiResult(code, readDecodedText(connection))
         }
-        if (body != null) connection.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
-        val code = connection.responseCode
-        if (code !in 200..299) ApiResult(code, error = IOException(requestError("Request failed", code, connection)))
-        else ApiResult(code, readDecodedText(connection))
     } catch (error: Throwable) {
         ApiResult(-1, error = error)
     }
@@ -1291,21 +1453,21 @@ class FileBrowserClient {
     ): ApiResult<ComicManifest> = try {
         val encodedPath = encodePath(remotePath)
         val url = profile.endpoint.trimEnd('/') + "/api/comic/manifest?path=$encodedPath"
-        val connection = open(url, "GET")
-        applyAuthorization(connection, token)
-        val code = connection.responseCode
-        if (code !in 200..299) ApiResult(code, error = IOException("Unable to get comic manifest ($code)"))
-        else {
-            val body = readDecodedText(connection)
-            val json = JSONObject(body)
-            val title = json.optString("title", remotePath.substringAfterLast('/'))
-            val pagesJson = json.optJSONArray("pages") ?: JSONArray()
-            val pages = (0 until pagesJson.length()).map { i ->
-                val p = pagesJson.getJSONObject(i)
-                ComicPage(index = p.getInt("index"), name = p.optString("name", "Page $i"))
+        withConnection(url, "GET", { applyAuthorization(this, token) }) { connection ->
+            val code = connection.responseCode
+            if (code !in 200..299) ApiResult(code, error = IOException("Unable to get comic manifest ($code)"))
+            else {
+                val body = readDecodedText(connection)
+                val json = JSONObject(body)
+                val title = json.optString("title", remotePath.substringAfterLast('/'))
+                val pagesJson = json.optJSONArray("pages") ?: JSONArray()
+                val pages = (0 until pagesJson.length()).map { i ->
+                    val p = pagesJson.getJSONObject(i)
+                    ComicPage(index = p.getInt("index"), name = p.optString("name", "Page $i"))
+                }
+                val count = json.optInt("count", pages.size)
+                ApiResult(code, ComicManifest(title, pages, count))
             }
-            val count = json.optInt("count", pages.size)
-            ApiResult(code, ComicManifest(title, pages, count))
         }
     } catch (error: Throwable) {
         ApiResult(-1, error = error)
@@ -1318,33 +1480,48 @@ class FileBrowserClient {
         content: String,
     ): ApiResult<Unit> = try {
         val url = apiUrl(profile, "/api/resources", remotePath)
-        val connection = open(url, "PUT")
-        applyAuthorization(connection, token)
-        connection.setRequestProperty("Content-Type", "text/plain; charset=utf-8")
-        connection.doOutput = true
         val bytes = content.toByteArray(Charsets.UTF_8)
-        connection.outputStream.use { it.write(bytes) }
-        val code = connection.responseCode
-        if (code in 200..299) {
-            ApiResult(code, Unit)
-        } else if (code == 404 || code == 405) {
+        val putResult = withConnection(
+            url,
+            "PUT",
+            {
+                applyAuthorization(this, token)
+                setRequestProperty("Content-Type", "text/plain; charset=utf-8")
+                doOutput = true
+            },
+        ) { connection ->
+            connection.outputStream.use { it.write(bytes) }
+            val code = connection.responseCode
+            if (code in 200..299) {
+                ApiResult(code, Unit)
+            } else {
+                val errBody = connection.errorStream?.bufferedReader()?.use { it.readText() } ?: ""
+                ApiResult(code, error = IOException("Unable to save file ($code): $errBody"))
+            }
+        }
+        if (putResult.code in 200..299 || (putResult.code != 404 && putResult.code != 405)) {
+            putResult
+        } else {
             // Fallback to POST with override=true (which handles both new and existing files)
             val postUrl = apiUrl(profile, "/api/resources", remotePath) + "?override=true"
-            val postConn = open(postUrl, "POST")
-            applyAuthorization(postConn, token)
-            postConn.setRequestProperty("Content-Type", "text/plain; charset=utf-8")
-            postConn.doOutput = true
-            postConn.outputStream.use { it.write(bytes) }
-            val postCode = postConn.responseCode
-            if (postCode in 200..299) {
-                ApiResult(postCode, Unit)
-            } else {
-                val errBody = postConn.errorStream?.bufferedReader()?.use { it.readText() } ?: ""
-                ApiResult(postCode, error = IOException("Unable to save file ($postCode): $errBody"))
+            withConnection(
+                postUrl,
+                "POST",
+                {
+                    applyAuthorization(this, token)
+                    setRequestProperty("Content-Type", "text/plain; charset=utf-8")
+                    doOutput = true
+                },
+            ) { postConn ->
+                postConn.outputStream.use { it.write(bytes) }
+                val postCode = postConn.responseCode
+                if (postCode in 200..299) {
+                    ApiResult(postCode, Unit)
+                } else {
+                    val errBody = postConn.errorStream?.bufferedReader()?.use { it.readText() } ?: ""
+                    ApiResult(postCode, error = IOException("Unable to save file ($postCode): $errBody"))
+                }
             }
-        } else {
-            val errBody = connection.errorStream?.bufferedReader()?.use { it.readText() } ?: ""
-            ApiResult(code, error = IOException("Unable to save file ($code): $errBody"))
         }
     } catch (error: Throwable) {
         ApiResult(-1, error = error)
@@ -1359,23 +1536,23 @@ class FileBrowserClient {
     ): ApiResult<File> = try {
         val encodedPath = encodePath(remotePath)
         val url = profile.endpoint.trimEnd('/') + "/api/comic/page?path=$encodedPath&page=$pageIndex"
-        val connection = open(url, "GET")
-        applyAuthorization(connection, token)
-        val code = connection.responseCode
-        if (code !in 200..299) ApiResult(code, error = IOException("Unable to load comic page ($code)"))
-        else {
-            destination.parentFile?.mkdirs()
-            val temp = File(destination.parentFile, ".page-${destination.name}.tmp")
-            connection.inputStream.use { input ->
-                temp.outputStream().buffered().use { output ->
-                    input.copyTo(output)
+        withConnection(url, "GET", { applyAuthorization(this, token) }) { connection ->
+            val code = connection.responseCode
+            if (code !in 200..299) ApiResult(code, error = IOException("Unable to load comic page ($code)"))
+            else {
+                destination.parentFile?.mkdirs()
+                val temp = File(destination.parentFile, ".page-${destination.name}.tmp")
+                connection.inputStream.use { input ->
+                    temp.outputStream().buffered().use { output ->
+                        input.copyTo(output)
+                    }
                 }
+                if (temp.exists()) {
+                    if (destination.exists()) destination.delete()
+                    temp.renameTo(destination)
+                }
+                ApiResult(code, destination)
             }
-            if (temp.exists()) {
-                if (destination.exists()) destination.delete()
-                temp.renameTo(destination)
-            }
-            ApiResult(code, destination)
         }
     } catch (error: Throwable) {
         ApiResult(-1, error = error)
@@ -1393,29 +1570,38 @@ class FileBrowserClient {
     ): ApiResult<File> = try {
         require(remotePath.isNotBlank()) { "Remote path is required" }
         val url = apiUrl(profile, "/api/preview/big", remotePath) + "?inline=true"
-        val connection = open(url, "GET")
-        connection.readTimeout = 25_000
-        applyAuthorization(connection, token)
-        val code = connection.responseCode
-        if (code !in 200..299) {
-            downloadPreviewImageResult(profile, token, remotePath, destination)
-        } else {
-            destination.parentFile?.mkdirs()
-            val temporary = File(destination.parentFile ?: File("."), ".${destination.name}.part")
-            try {
-                connection.inputStream.use { input ->
-                    temporary.outputStream().buffered().use { output ->
-                        input.copyTo(output)
+        val bigResult = withConnection(
+            url,
+            "GET",
+            {
+                readTimeout = 25_000
+                applyAuthorization(this, token)
+            },
+        ) { connection ->
+            val code = connection.responseCode
+            if (code !in 200..299) {
+                ApiResult<File>(code)
+            } else {
+                destination.parentFile?.mkdirs()
+                val temporary = File(destination.parentFile ?: File("."), ".${destination.name}.part")
+                try {
+                    connection.inputStream.use { input ->
+                        temporary.outputStream().buffered().use { output ->
+                            input.copyTo(output)
+                        }
                     }
+                    check(temporary.length() > 0L) { "Empty preview image" }
+                    if (destination.exists() && !destination.delete()) throw IOException("Unable to replace destination")
+                    if (!temporary.renameTo(destination)) throw IOException("Unable to finalize preview download")
+                    ApiResult(code, destination)
+                } finally {
+                    if (temporary.exists()) temporary.delete()
                 }
-                check(temporary.length() > 0L) { "Empty preview image" }
-                if (destination.exists() && !destination.delete()) throw IOException("Unable to replace destination")
-                if (!temporary.renameTo(destination)) throw IOException("Unable to finalize preview download")
-                ApiResult(code, destination)
-            } finally {
-                if (temporary.exists()) temporary.delete()
             }
         }
+        if (bigResult.code in 200..299 && bigResult.value != null) bigResult
+        else if (bigResult.code == 401 || bigResult.code == 403) ApiResult(bigResult.code, error = IOException("Preview unauthorized (${bigResult.code})"))
+        else downloadPreviewImageResult(profile, token, remotePath, destination)
     } catch (_: Throwable) {
         downloadPreviewImageResult(profile, token, remotePath, destination)
     }
@@ -1432,28 +1618,37 @@ class FileBrowserClient {
     ): ApiResult<File> = try {
         require(remotePath.isNotBlank()) { "Remote path is required" }
         val url = rawUrl(profile, remotePath) + "?inline=true"
-        val connection = open(url, "GET")
-        connection.readTimeout = 30_000
-        applyAuthorization(connection, token)
-        val code = connection.responseCode
-        if (code !in 200..299) {
-            downloadResult(profile, token, remotePath, destination)
-        } else {
-            destination.parentFile?.mkdirs()
-            val temporary = File(destination.parentFile ?: File("."), ".${destination.name}.part")
-            try {
-                connection.inputStream.use { input ->
-                    temporary.outputStream().buffered().use { output ->
-                        input.copyTo(output)
+        val previewResult = withConnection(
+            url,
+            "GET",
+            {
+                readTimeout = 30_000
+                applyAuthorization(this, token)
+            },
+        ) { connection ->
+            val code = connection.responseCode
+            if (code !in 200..299) {
+                ApiResult<File>(code)
+            } else {
+                destination.parentFile?.mkdirs()
+                val temporary = File(destination.parentFile ?: File("."), ".${destination.name}.part")
+                try {
+                    connection.inputStream.use { input ->
+                        temporary.outputStream().buffered().use { output ->
+                            input.copyTo(output)
+                        }
                     }
+                    if (destination.exists() && !destination.delete()) throw IOException("Unable to replace destination")
+                    if (!temporary.renameTo(destination)) throw IOException("Unable to finalize preview download")
+                    ApiResult(code, destination)
+                } finally {
+                    if (temporary.exists()) temporary.delete()
                 }
-                if (destination.exists() && !destination.delete()) throw IOException("Unable to replace destination")
-                if (!temporary.renameTo(destination)) throw IOException("Unable to finalize preview download")
-                ApiResult(code, destination)
-            } finally {
-                if (temporary.exists()) temporary.delete()
             }
         }
+        if (previewResult.code in 200..299 && previewResult.value != null) previewResult
+        else if (previewResult.code == 401 || previewResult.code == 403) ApiResult(previewResult.code, error = IOException("Preview unauthorized (${previewResult.code})"))
+        else downloadResult(profile, token, remotePath, destination)
     } catch (error: Throwable) {
         ApiResult(-1, error = error)
     }
@@ -1464,35 +1659,41 @@ class FileBrowserClient {
         refresh: Boolean = false,
     ): ApiResult<List<CastDevice>> = try {
         val url = profile.endpoint.trimEnd('/') + "/api/cast/devices" + if (refresh) "?refresh=true" else ""
-        val connection = open(url, "GET")
-        connection.connectTimeout = 8_000
-        connection.readTimeout = 12_000
-        applyAuthorization(connection, token)
-        val code = connection.responseCode
-        if (code !in 200..299) {
-            ApiResult(code, error = IOException(requestError("Không thể quét thiết bị Cast", code, connection)))
-        } else {
-            val body = readDecodedText(connection)
-            val json = JSONObject(body)
-            val arr = json.optJSONArray("devices") ?: JSONArray()
-            val devices = buildList {
-                for (i in 0 until arr.length()) {
-                    val obj = arr.getJSONObject(i)
-                    add(
-                        CastDevice(
-                            id = obj.optString("id"),
-                            name = obj.optString("name", "TV"),
-                            model = obj.optString("model"),
-                            manufacturer = obj.optString("manufacturer"),
-                            address = obj.optString("address"),
-                            locationUrl = obj.optString("locationUrl"),
-                            controlUrl = obj.optString("controlUrl"),
-                            type = obj.optString("type", "dlna"),
+        withConnection(
+            url,
+            "GET",
+            {
+                connectTimeout = 8_000
+                readTimeout = 12_000
+                applyAuthorization(this, token)
+            },
+        ) { connection ->
+            val code = connection.responseCode
+            if (code !in 200..299) {
+                ApiResult(code, error = IOException(requestError("Unable to scan Cast devices", code, connection)))
+            } else {
+                val body = readDecodedText(connection)
+                val json = JSONObject(body)
+                val arr = json.optJSONArray("devices") ?: JSONArray()
+                val devices = buildList {
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.getJSONObject(i)
+                        add(
+                            CastDevice(
+                                id = obj.optString("id"),
+                                name = obj.optString("name", "TV"),
+                                model = obj.optString("model"),
+                                manufacturer = obj.optString("manufacturer"),
+                                address = obj.optString("address"),
+                                locationUrl = obj.optString("locationUrl"),
+                                controlUrl = obj.optString("controlUrl"),
+                                type = obj.optString("type", "dlna"),
+                            )
                         )
-                    )
+                    }
                 }
+                ApiResult(code, devices)
             }
-            ApiResult(code, devices)
         }
     } catch (error: Throwable) {
         ApiResult(-1, error = error)
@@ -1504,33 +1705,38 @@ class FileBrowserClient {
         request: CastControlRequest,
     ): ApiResult<String> = try {
         val url = profile.endpoint.trimEnd('/') + "/api/cast/control"
-        val connection = open(url, "POST").apply {
-            doOutput = true
-            connectTimeout = 8_000
-            readTimeout = 15_000
-            setRequestProperty("Content-Type", "application/json; charset=utf-8")
-            setRequestProperty("Accept", "application/json")
-            applyAuthorization(this, token)
-        }
-        val payload = JSONObject()
-            .put("action", request.action)
-            .put("controlUrl", request.controlUrl)
-            .put("deviceAddr", request.deviceAddr)
-            .put("filePath", request.filePath)
-            .put("subtitleUrl", request.subtitleUrl)
-            .put("startTime", request.startTime)
-            .put("seekSeconds", request.seekSeconds)
-            .put("playbackRate", request.playbackRate)
-            .toString()
-            .toByteArray(Charsets.UTF_8)
-        connection.outputStream.use { it.write(payload) }
-        val code = connection.responseCode
-        if (code !in 200..299) {
-            val errText = connection.errorStream?.bufferedReader()?.use { it.readText() }?.trim().orEmpty()
-            ApiResult(code, error = IOException(errText.ifEmpty { "Lỗi điều khiển Cast ($code)" }))
-        } else {
-            val body = readDecodedText(connection)
-            ApiResult(code, body)
+        withConnection(
+            url,
+            "POST",
+            {
+                doOutput = true
+                connectTimeout = 8_000
+                readTimeout = 15_000
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                setRequestProperty("Accept", "application/json")
+                applyAuthorization(this, token)
+            },
+        ) { connection ->
+            val payload = JSONObject()
+                .put("action", request.action)
+                .put("controlUrl", request.controlUrl)
+                .put("deviceAddr", request.deviceAddr)
+                .put("filePath", request.filePath)
+                .put("subtitleUrl", request.subtitleUrl)
+                .put("startTime", request.startTime)
+                .put("seekSeconds", request.seekSeconds)
+                .put("playbackRate", request.playbackRate)
+                .toString()
+                .toByteArray(Charsets.UTF_8)
+            connection.outputStream.use { it.write(payload) }
+            val code = connection.responseCode
+            if (code !in 200..299) {
+                val errText = connection.errorStream?.bufferedReader()?.use { it.readText() }?.trim().orEmpty()
+                ApiResult(code, error = IOException(errText.ifEmpty { "Cast control failed ($code)" }))
+            } else {
+                val body = readDecodedText(connection)
+                ApiResult(code, body)
+            }
         }
     } catch (error: Throwable) {
         ApiResult(-1, error = error)
@@ -1541,46 +1747,52 @@ class FileBrowserClient {
         token: String?,
     ): ApiResult<CastStatus> = try {
         val url = profile.endpoint.trimEnd('/') + "/api/cast/status"
-        val connection = open(url, "GET")
-        connection.connectTimeout = 4_000
-        connection.readTimeout = 4_000
-        applyAuthorization(connection, token)
-        val code = connection.responseCode
-        if (code !in 200..299) {
-            ApiResult(code, error = IOException("Không thể lấy trạng thái Cast ($code)"))
-        } else {
-            val body = readDecodedText(connection)
-            val json = JSONObject(body)
-            val active = json.optBoolean("active", false)
-            val devObj = json.optJSONObject("device")
-            val dev = if (devObj != null && devObj.optString("controlUrl").isNotBlank()) {
-                CastDevice(
-                    id = devObj.optString("id"),
-                    name = devObj.optString("name", "TV"),
-                    model = devObj.optString("model"),
-                    manufacturer = devObj.optString("manufacturer"),
-                    address = devObj.optString("address"),
-                    locationUrl = devObj.optString("locationUrl"),
-                    controlUrl = devObj.optString("controlUrl"),
-                    type = devObj.optString("type", "dlna"),
+        withConnection(
+            url,
+            "GET",
+            {
+                connectTimeout = 4_000
+                readTimeout = 4_000
+                applyAuthorization(this, token)
+            },
+        ) { connection ->
+            val code = connection.responseCode
+            if (code !in 200..299) {
+                ApiResult(code, error = IOException("Unable to read Cast status ($code)"))
+            } else {
+                val body = readDecodedText(connection)
+                val json = JSONObject(body)
+                val active = json.optBoolean("active", false)
+                val devObj = json.optJSONObject("device")
+                val dev = if (devObj != null && devObj.optString("controlUrl").isNotBlank()) {
+                    CastDevice(
+                        id = devObj.optString("id"),
+                        name = devObj.optString("name", "TV"),
+                        model = devObj.optString("model"),
+                        manufacturer = devObj.optString("manufacturer"),
+                        address = devObj.optString("address"),
+                        locationUrl = devObj.optString("locationUrl"),
+                        controlUrl = devObj.optString("controlUrl"),
+                        type = devObj.optString("type", "dlna"),
+                    )
+                } else null
+                ApiResult(
+                    code,
+                    CastStatus(
+                        active = active,
+                        device = dev,
+                        controlUrl = json.optString("controlUrl"),
+                        filePath = json.optString("filePath"),
+                        fileName = json.optString("fileName"),
+                        mediaType = json.optString("mediaType"),
+                        state = json.optString("state"),
+                        currentTime = json.optDouble("currentTime", 0.0),
+                        duration = json.optDouble("duration", 0.0),
+                        playbackRate = json.optDouble("playbackRate", 1.0).let { if (it <= 0.0) 1.0 else it },
+                        updatedAt = json.optLong("updatedAt", 0L),
+                    )
                 )
-            } else null
-            ApiResult(
-                code,
-                CastStatus(
-                    active = active,
-                    device = dev,
-                    controlUrl = json.optString("controlUrl"),
-                    filePath = json.optString("filePath"),
-                    fileName = json.optString("fileName"),
-                    mediaType = json.optString("mediaType"),
-                    state = json.optString("state"),
-                    currentTime = json.optDouble("currentTime", 0.0),
-                    duration = json.optDouble("duration", 0.0),
-                    playbackRate = json.optDouble("playbackRate", 1.0).let { if (it <= 0.0) 1.0 else it },
-                    updatedAt = json.optLong("updatedAt", 0L),
-                )
-            )
+            }
         }
     } catch (error: Throwable) {
         ApiResult(-1, error = error)

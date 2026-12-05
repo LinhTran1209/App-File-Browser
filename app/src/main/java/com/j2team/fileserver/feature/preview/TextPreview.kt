@@ -49,6 +49,7 @@ import kotlinx.coroutines.withContext
 
 private const val TEXT_PAGE_BYTES = 128 * 1024
 private const val MAX_RETAINED_TEXT_PAGES = 32
+private const val MAX_EDITABLE_TEXT_BYTES = 5L * 1024L * 1024L
 
 data class TextPage(val text: String)
 internal data class RenderedTextPage(val id: Long, val page: TextPage)
@@ -116,7 +117,9 @@ internal fun TextPreview(
     val pages = remember(profile.id, item.path) { mutableStateListOf<RenderedTextPage>() }
     var exhausted by remember(profile.id, item.path) { mutableStateOf(false) }
     var nextPageId by remember(profile.id, item.path) { mutableStateOf(0L) }
-    var isLoaded by remember(profile.id, item.path) { mutableStateOf(false) }
+    var downloadedFile by remember(profile.id, item.path) { mutableStateOf<File?>(null) }
+    var draftLoaded by remember(profile.id, item.path) { mutableStateOf(false) }
+    var loadingDraft by remember(profile.id, item.path) { mutableStateOf(false) }
 
     DisposableEffect(profile.id, item.path) {
         onDispose {
@@ -130,14 +133,35 @@ internal fun TextPreview(
         }
         result
             .onSuccess { downloaded ->
-                val fullText = downloaded.readText(Charsets.UTF_8)
-                onTextDraftChange(fullText)
-                isLoaded = true
-                pager = TextPager(downloaded.inputStream())
+                downloadedFile = downloaded
+                pager = withContext(Dispatchers.IO) { TextPager(downloaded.inputStream()) }
             }
             .onFailure {
                 exhausted = true
                 onError(it.message ?: "Unable to load text preview")
+            }
+    }
+
+    LaunchedEffect(isEditing, downloadedFile, draftLoaded) {
+        val file = downloadedFile ?: return@LaunchedEffect
+        if (!isEditing || draftLoaded) return@LaunchedEffect
+        loadingDraft = true
+        val draftResult = withContext(Dispatchers.IO) {
+            runCatching {
+                require(file.length() <= MAX_EDITABLE_TEXT_BYTES) {
+                    "Text file is too large to edit (>5 MB)"
+                }
+                file.readText(Charsets.UTF_8)
+            }
+        }
+        loadingDraft = false
+        draftResult
+            .onSuccess { fullText ->
+                onTextDraftChange(fullText)
+                draftLoaded = true
+            }
+            .onFailure {
+                onError(it.message ?: "Unable to load text for editing")
             }
     }
 
@@ -146,22 +170,27 @@ internal fun TextPreview(
             modifier = modifier
                 .fillMaxSize()
                 .background(Color(0xFF0E0E0E))
-                .padding(start = 16.dp, end = 16.dp, top = 64.dp, bottom = 64.dp)
+                .padding(start = 16.dp, end = 16.dp, top = 64.dp, bottom = 64.dp),
+            contentAlignment = Alignment.Center,
         ) {
-            BasicTextField(
-                value = textDraft,
-                onValueChange = onTextDraftChange,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .verticalScroll(rememberScrollState()),
-                textStyle = TextStyle(
-                    color = Color(0xFFECECEC),
-                    fontSize = 14.sp,
-                    fontFamily = FontFamily.Monospace,
-                    lineHeight = 22.sp
-                ),
-                cursorBrush = SolidColor(Color(0xFF2196F3))
-            )
+            if (loadingDraft || !draftLoaded) {
+                CircularProgressIndicator(color = Color(0xFF2196F3))
+            } else {
+                BasicTextField(
+                    value = textDraft,
+                    onValueChange = onTextDraftChange,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState()),
+                    textStyle = TextStyle(
+                        color = Color(0xFFECECEC),
+                        fontSize = 14.sp,
+                        fontFamily = FontFamily.Monospace,
+                        lineHeight = 22.sp
+                    ),
+                    cursorBrush = SolidColor(Color(0xFF2196F3))
+                )
+            }
         }
         return
     }

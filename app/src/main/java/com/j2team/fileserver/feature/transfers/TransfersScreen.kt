@@ -51,7 +51,7 @@ fun TransfersScreen(store: TransferStore, coordinator: TransferCoordinator?, onB
         AppBar(stringResource(R.string.transfers), onBack)
         PrimaryTabRow(selectedTabIndex = tab.ordinal) {
             TransferTab.entries.forEach { choice ->
-                Tab(selected = tab == choice, onClick = { tab = choice }, text = { Text(if (choice == TransferTab.Downloads) "Downloads" else "Uploads") })
+                Tab(selected = tab == choice, onClick = { tab = choice }, text = { Text(stringResource(if (choice == TransferTab.Downloads) R.string.downloads_tab else R.string.uploads_tab)) })
             }
         }
         if (visible.isNotEmpty()) {

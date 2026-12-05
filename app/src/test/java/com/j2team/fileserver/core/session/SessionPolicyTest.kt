@@ -240,6 +240,64 @@ class SessionPolicyTest {
         }
     }
 
+    @Test
+    fun listWithPermissionsRenewsExpiredTokenWhenUsersEndpointReturns401() = runTest {
+        val loginCalls = AtomicInteger(0)
+        val validToken = "hdr." + java.util.Base64.getUrlEncoder().withoutPadding()
+            .encodeToString("{\"user\":{\"id\":9}}".toByteArray()) + ".sig"
+        val expiredToken = "hdr." + java.util.Base64.getUrlEncoder().withoutPadding()
+            .encodeToString("{\"user\":{\"id\":9}}".toByteArray()) + ".old"
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {
+            createContext("/api/login") { exchange ->
+                loginCalls.incrementAndGet()
+                exchange.requestBody.close()
+                val bytes = "\"$validToken\"".toByteArray(Charsets.UTF_8)
+                exchange.sendResponseHeaders(200, bytes.size.toLong())
+                exchange.responseBody.use { it.write(bytes) }
+            }
+            createContext("/api/users/9") { exchange ->
+                if (exchange.requestHeaders.getFirst("X-Auth") != validToken) {
+                    exchange.sendResponseHeaders(401, -1)
+                } else {
+                    val bytes = "{\"id\":9,\"perm\":{\"download\":true,\"create\":true}}".toByteArray(Charsets.UTF_8)
+                    exchange.sendResponseHeaders(200, bytes.size.toLong())
+                    exchange.responseBody.use { it.write(bytes) }
+                }
+                exchange.close()
+            }
+            createContext("/api/resources/") { exchange ->
+                if (exchange.requestHeaders.getFirst("X-Auth") != validToken) {
+                    exchange.sendResponseHeaders(401, -1)
+                } else {
+                    val bytes = "{\"items\":[{\"name\":\"a.txt\",\"path\":\"/a.txt\",\"isDir\":false,\"size\":1}]}".toByteArray(Charsets.UTF_8)
+                    exchange.sendResponseHeaders(200, bytes.size.toLong())
+                    exchange.responseBody.use { it.write(bytes) }
+                }
+                exchange.close()
+            }
+            start()
+        }
+        val profile = ServerProfile("renew-perm", "Test", "http", "127.0.0.1", server.address.port, "/")
+        val secrets = ProcessSecretStore().apply {
+            put(profile.id, StoredCredential("linh3", "secret".toCharArray()))
+        }
+        val repository = SessionRepository(
+            secretStore = secrets,
+            transport = FileBrowserClient(),
+            tokenStore = mutableMapOf(profile.id to expiredToken),
+        )
+        try {
+            val result = repository.listWithPermissions(profile, "/")
+            assertTrue(result.exceptionOrNull()?.message, result.isSuccess)
+            assertEquals(1, loginCalls.get())
+            assertEquals(1, result.getOrThrow().resources.size)
+            assertTrue(result.getOrThrow().directoryPermissions.canDownload)
+        } finally {
+            server.stop(0)
+            secrets.clearAll()
+        }
+    }
+
     private class FakeTransport(private val responses: MutableList<Int>) : SessionPolicy.TokenRefresher {
         var loginCalls = 0
         var requestCalls = 0

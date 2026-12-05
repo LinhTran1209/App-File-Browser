@@ -545,6 +545,7 @@ internal fun PreviewScreen(
 
         // 4. Save Success Floating Notification Banner
         if (showCastDialog) {
+            val castingLabel = stringResource(R.string.casting_to_device)
             CastDialog(
                 profile = profile,
                 sessionRepository = sessionRepository,
@@ -553,7 +554,7 @@ internal fun PreviewScreen(
                 currentTimeSeconds = if (kind == PreviewKind.Video || kind == PreviewKind.Audio) CastSessionManager.currentMediaPositionSec else 0.0,
                 isMediaFile = kind == PreviewKind.Video || kind == PreviewKind.Audio,
                 onCastStarted = { device ->
-                    saveNotification = "Đang truyền lên ${device.name}"
+                    saveNotification = String.format(castingLabel, device.name)
                 },
                 onDismiss = { showCastDialog = false }
             )

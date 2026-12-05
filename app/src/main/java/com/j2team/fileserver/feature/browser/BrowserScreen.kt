@@ -37,17 +37,23 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
@@ -72,6 +78,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.j2team.fileserver.AppBar
@@ -133,6 +140,8 @@ private data class PendingArchiveDownload(
 
 private enum class DestinationOperation { Copy, Move }
 
+internal enum class ResourceSortField { Name, Size, Type }
+
 @OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun BrowserScreen(
@@ -177,7 +186,14 @@ fun BrowserScreen(
     var destinationPath by remember(path) { mutableStateOf(path) }
     var destinationDirectories by remember { mutableStateOf<List<RemoteResource>>(emptyList()) }
     var destinationLoading by remember { mutableStateOf(false) }
+    var sortField by remember { mutableStateOf(ResourceSortField.Name) }
     var sortAscending by remember { mutableStateOf(true) }
+    var sortMenuOpen by remember { mutableStateOf(false) }
+    var searchOpen by remember { mutableStateOf(false) }
+    var searchQuery by remember { mutableStateOf("") }
+    var searchResults by remember { mutableStateOf<List<RemoteResource>?>(null) }
+    var searching by remember { mutableStateOf(false) }
+    var searchError by remember { mutableStateOf<String?>(null) }
     var renameDialogOpen by remember { mutableStateOf(false) }
     var renameValue by remember { mutableStateOf("") }
     var pathDialogOpen by remember { mutableStateOf(false) }
@@ -210,8 +226,40 @@ fun BrowserScreen(
     BackHandler(enabled = preview == null) {
         when {
             selectedPaths.isNotEmpty() -> selectedPaths = emptySet()
+            searchOpen -> {
+                searchOpen = false
+                searchQuery = ""
+                searchResults = null
+                searchError = null
+            }
             BrowserPath.normalize(path) != basePath -> path = BrowserPath.parent(path)
             else -> onBack()
+        }
+    }
+
+    fun performSearch(rawQuery: String) {
+        val current = profile ?: return
+        val q = rawQuery.trim()
+        if (q.isEmpty()) {
+            searchResults = null
+            searchError = null
+            return
+        }
+        searching = true
+        searchError = null
+        scope.launch {
+            withContext(Dispatchers.IO) { sessionRepository.search(current, path, q) }
+                .onSuccess { found ->
+                    searchResults = found
+                        .filterNot { it.name.startsWith(".") }
+                        .map { it.copy(permissions = directoryPermissions) }
+                        .sortedByOption(sortField, sortAscending)
+                }
+                .onFailure {
+                    searchError = it.message ?: it.toString()
+                    searchResults = emptyList()
+                }
+            searching = false
         }
     }
 
@@ -223,7 +271,7 @@ fun BrowserScreen(
                 .onSuccess { listing ->
                     directoryPermissions = listing.directoryPermissions
                     resources = listing.resources.filterNot { it.name.startsWith(".") }
-                        .sortedByResourceName(sortAscending)
+                        .sortedByOption(sortField, sortAscending)
                     selectedPaths = selectedPaths.intersect(resources.mapTo(mutableSetOf()) { it.path })
                     listError = null
                 }
@@ -236,7 +284,13 @@ fun BrowserScreen(
             }
         }
     }
-    LaunchedEffect(profile, path) { refresh() }
+    LaunchedEffect(profile, path) {
+        searchOpen = false
+        searchQuery = ""
+        searchResults = null
+        searchError = null
+        refresh()
+    }
     LaunchedEffect(path) { onPathChanged(BrowserPath.normalize(path)) }
     LaunchedEffect(path, pathScrollState.maxValue) {
         pathScrollState.scrollTo(pathScrollState.maxValue)
@@ -578,16 +632,16 @@ fun BrowserScreen(
             onDismissRequest = {
                 if (pendingDownload != null) resolveDownload(DownloadConflict.Cancel) else resolveArchiveDownload(DownloadConflict.Cancel)
             },
-            title = { Text("File already exists") },
-            text = { Text("Choose how to save $conflictingName.") },
+            title = { Text(stringResource(R.string.file_already_exists)) },
+            text = { Text(stringResource(R.string.choose_how_to_save, conflictingName)) },
             confirmButton = { TextButton(onClick = {
                 if (pendingDownload != null) resolveDownload(DownloadConflict.Replace) else resolveArchiveDownload(DownloadConflict.Replace)
-            }) { Text("Replace") } },
+            }) { Text(stringResource(R.string.replace)) } },
             dismissButton = {
                 Row {
                     TextButton(onClick = {
                         if (pendingDownload != null) resolveDownload(DownloadConflict.KeepBoth) else resolveArchiveDownload(DownloadConflict.KeepBoth)
-                    }) { Text("Keep both") }
+                    }) { Text(stringResource(R.string.keep_both)) }
                     TextButton(onClick = {
                         if (pendingDownload != null) resolveDownload(DownloadConflict.Cancel) else resolveArchiveDownload(DownloadConflict.Cancel)
                     }) { Text(stringResource(R.string.cancel)) }
@@ -789,8 +843,28 @@ fun BrowserScreen(
     Column(Modifier.fillMaxSize()) {
         if (selected.isEmpty()) {
             AppBar(profile?.displayName ?: stringResource(R.string.app_name), onBack = {
-                if (BrowserPath.normalize(path) != basePath) path = BrowserPath.parent(path) else onBack()
+                if (searchOpen) {
+                    searchOpen = false
+                    searchQuery = ""
+                    searchResults = null
+                    searchError = null
+                } else if (BrowserPath.normalize(path) != basePath) path = BrowserPath.parent(path) else onBack()
             }, action = {
+                IconButton(
+                    onClick = {
+                        if (searchOpen) {
+                            searchOpen = false
+                            searchQuery = ""
+                            searchResults = null
+                            searchError = null
+                        } else {
+                            searchOpen = true
+                        }
+                    },
+                    modifier = Modifier.size(48.dp),
+                ) {
+                    Icon(painterResource(AppIcons.Search), stringResource(R.string.search_files), modifier = Modifier.size(24.dp))
+                }
                 IconButton(onClick = onTransfers, modifier = Modifier.size(48.dp)) {
                     BadgedBox(badge = { if (transferTasks.attentionCount() > 0) Badge { Text(transferTasks.attentionBadge()) } }) {
                         Icon(painterResource(AppIcons.Transfers), stringResource(R.string.transfers), modifier = Modifier.size(28.dp))
@@ -891,32 +965,120 @@ fun BrowserScreen(
                 mutationError = null; uploadFolderPicker.launch(null)
             }
         }
+        if (searchOpen) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = {
+                        searchQuery = it
+                        if (it.isBlank()) {
+                            searchResults = null
+                            searchError = null
+                        }
+                    },
+                    placeholder = { Text(stringResource(R.string.search_placeholder)) },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    keyboardActions = KeyboardActions(onSearch = { performSearch(searchQuery) }),
+                    trailingIcon = {
+                        if (searchQuery.isNotEmpty()) {
+                            TextButton(
+                                onClick = {
+                                    searchQuery = ""
+                                    searchResults = null
+                                    searchError = null
+                                },
+                                contentPadding = PaddingValues(0.dp),
+                            ) { Text("✕") }
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
+                )
+                IconButton(
+                    onClick = { performSearch(searchQuery) },
+                    enabled = searchQuery.isNotBlank() && !searching,
+                    modifier = Modifier.size(48.dp),
+                ) {
+                    Icon(painterResource(AppIcons.Search), stringResource(R.string.search_files))
+                }
+            }
+        }
+        val activeSearch = searchOpen && searchResults != null
+        val displayedResources = if (activeSearch) searchResults.orEmpty() else resources
+        val sortFieldLabel = when (sortField) {
+            ResourceSortField.Name -> stringResource(R.string.sort_by_name)
+            ResourceSortField.Size -> stringResource(R.string.sort_by_size)
+            ResourceSortField.Type -> stringResource(R.string.sort_by_type)
+        }
         Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
             DiskUsageSummary(diskUsage, Modifier.weight(1f))
             Row(verticalAlignment = Alignment.CenterVertically) {
-                TextButton(
+                Box {
+                    TextButton(
+                        onClick = { sortMenuOpen = true },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    ) {
+                        Text(sortFieldLabel)
+                    }
+                    DropdownMenu(expanded = sortMenuOpen, onDismissRequest = { sortMenuOpen = false }) {
+                        ResourceSortField.entries.forEach { option ->
+                            val label = when (option) {
+                                ResourceSortField.Name -> stringResource(R.string.sort_by_name)
+                                ResourceSortField.Size -> stringResource(R.string.sort_by_size)
+                                ResourceSortField.Type -> stringResource(R.string.sort_by_type)
+                            }
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = if (option == sortField) "✓ $label" else label,
+                                        fontWeight = if (option == sortField) FontWeight.SemiBold else FontWeight.Normal,
+                                    )
+                                },
+                                onClick = {
+                                    sortField = option
+                                    sortMenuOpen = false
+                                    resources = resources.sortedByOption(sortField, sortAscending)
+                                    searchResults = searchResults?.sortedByOption(sortField, sortAscending)
+                                    scope.launch {
+                                        if (settings.gridView) gridState.scrollToItem(0) else listState.scrollToItem(0)
+                                    }
+                                },
+                            )
+                        }
+                    }
+                }
+                IconButton(
                     onClick = {
                         sortAscending = !sortAscending
-                        resources = resources.sortedByResourceName(sortAscending)
+                        resources = resources.sortedByOption(sortField, sortAscending)
+                        searchResults = searchResults?.sortedByOption(sortField, sortAscending)
                         scope.launch {
                             if (settings.gridView) gridState.scrollToItem(0) else listState.scrollToItem(0)
                         }
                     },
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    modifier = Modifier.size(36.dp),
                 ) {
-                    Text(stringResource(R.string.name))
-                    Spacer(Modifier.width(4.dp))
                     Icon(
                         painterResource(if (sortAscending) AppIcons.SortAscending else AppIcons.SortDescending),
                         contentDescription = stringResource(if (sortAscending) R.string.sort_ascending else R.string.sort_descending),
                         modifier = Modifier.size(20.dp),
                     )
                 }
-                Spacer(Modifier.width(8.dp))
-                Text(stringResource(R.string.items_count, resources.size), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.width(4.dp))
+                Text(
+                    if (activeSearch) stringResource(R.string.search_results_count, displayedResources.size)
+                    else stringResource(R.string.items_count, displayedResources.size),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         }
-        if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+        if (loading || searching) LinearProgressIndicator(Modifier.fillMaxWidth())
+        searchError?.let { Text(stringResource(R.string.connection_failed, it), color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(16.dp)) }
         listError?.let { Text(stringResource(R.string.connection_failed, it), color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(16.dp)) }
         mutationError?.let { message ->
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -927,14 +1089,24 @@ fun BrowserScreen(
         downloadError?.let { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(16.dp)) }
         val openItem: (RemoteResource) -> Unit = { item ->
             if (selectedPaths.isNotEmpty()) selectedPaths = selectedPaths.toggle(item.path)
-            else if (item.isDirectory) path = item.path else preview = item
+            else if (item.isDirectory) {
+                searchOpen = false
+                searchQuery = ""
+                searchResults = null
+                searchError = null
+                path = item.path
+            } else preview = item
         }
         PullToRefreshBox(
-            isRefreshing = loading,
-            onRefresh = ::refresh,
+            isRefreshing = loading || searching,
+            onRefresh = { if (activeSearch) performSearch(searchQuery) else refresh() },
             modifier = Modifier.weight(1f),
         ) {
-            if (settings.gridView) {
+            if (activeSearch && displayedResources.isEmpty() && !searching) {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text(stringResource(R.string.search_empty), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            } else if (settings.gridView) {
                 LazyVerticalGrid(
                     columns = GridCells.Fixed(2),
                     state = gridState,
@@ -943,13 +1115,13 @@ fun BrowserScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    gridItems(resources, key = { it.path }) { item ->
+                    gridItems(displayedResources, key = { it.path }) { item ->
                         ResourceGridCard(item, settings, profile, sessionRepository, syncFolders.firstOrNull { BrowserPath.normalize(it.remotePath) == BrowserPath.normalize(item.path) }, item.path in selectedPaths, { openItem(item) }, { selectedPaths = selectedPaths.toggle(item.path) }, { download(item) })
                     }
                 }
             } else {
                 LazyColumn(Modifier.fillMaxSize(), state = listState, contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    items(resources, key = { it.path }) { item ->
+                    items(displayedResources, key = { it.path }) { item ->
                         ResourceRow(
                             item = item,
                             settings = settings,
@@ -960,6 +1132,7 @@ fun BrowserScreen(
                             onClick = { openItem(item) },
                             onLongClick = { selectedPaths = selectedPaths.toggle(item.path) },
                             onDownload = { download(item) },
+                            subtitleOverride = if (activeSearch) item.path.substringBeforeLast('/', "/") else null,
                         )
                     }
                 }
@@ -968,13 +1141,29 @@ fun BrowserScreen(
     }
 }
 
-private fun List<RemoteResource>.sortedByResourceName(ascending: Boolean): List<RemoteResource> = sortedWith { left, right ->
+internal fun List<RemoteResource>.sortedByOption(
+    field: ResourceSortField,
+    ascending: Boolean,
+): List<RemoteResource> = sortedWith { left, right ->
     if (left.isDirectory != right.isDirectory) {
         if (left.isDirectory) -1 else 1
     } else {
-        left.name.compareTo(right.name, ignoreCase = true) * if (ascending) 1 else -1
+        val primary = when (field) {
+            ResourceSortField.Name -> left.name.compareTo(right.name, ignoreCase = true)
+            ResourceSortField.Size -> left.size.compareTo(right.size)
+            ResourceSortField.Type -> {
+                val leftExt = left.name.substringAfterLast('.', "").lowercase()
+                val rightExt = right.name.substringAfterLast('.', "").lowercase()
+                leftExt.compareTo(rightExt)
+            }
+        }
+        val ordered = if (primary != 0) primary else left.name.compareTo(right.name, ignoreCase = true)
+        ordered * if (ascending) 1 else -1
     }
 }
+
+private fun List<RemoteResource>.sortedByResourceName(ascending: Boolean): List<RemoteResource> =
+    sortedByOption(ResourceSortField.Name, ascending)
 
 internal data class SortRequest(
     val ascending: Boolean,
@@ -1046,6 +1235,7 @@ private fun ResourceRow(
     onClick: () -> Unit,
     onLongClick: () -> Unit,
     onDownload: () -> Unit,
+    subtitleOverride: String? = null,
 ) {
     Card(
         modifier = Modifier.fillMaxWidth().height(72.dp)
@@ -1060,7 +1250,13 @@ private fun ResourceRow(
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Text(item.name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(if (item.isDirectory) stringResource(R.string.folder) else formatBytes(item.size), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(
+                    subtitleOverride ?: if (item.isDirectory) stringResource(R.string.folder) else formatBytes(item.size),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
             if (item.isDirectory) Text("›", style = MaterialTheme.typography.titleLarge)
             else if (item.permissions.canDownload) IconButton(onClick = onDownload, modifier = Modifier.size(48.dp)) {

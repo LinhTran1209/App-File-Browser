@@ -11,12 +11,8 @@ import android.os.LocaleList
 import android.provider.DocumentsContract
 import androidx.activity.ComponentActivity
 import androidx.activity.enableEdgeToEdge
-import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
@@ -32,13 +28,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.j2team.fileserver.core.model.RemoteResource
 import com.j2team.fileserver.core.model.ServerProfile
 import com.j2team.fileserver.core.network.Endpoint
 import com.j2team.fileserver.core.session.LoginRequiredException
@@ -47,7 +41,6 @@ import com.j2team.fileserver.core.ui.FileServerTheme
 import com.j2team.fileserver.core.ui.AppIcons
 import com.j2team.fileserver.feature.browser.BrowserPath
 import com.j2team.fileserver.feature.browser.BrowserScreen
-import com.j2team.fileserver.feature.preview.PreviewScreen
 import com.j2team.fileserver.feature.servers.ServerStore
 import com.j2team.fileserver.feature.settings.AppSettings
 import com.j2team.fileserver.feature.settings.AppTheme
@@ -56,6 +49,7 @@ import com.j2team.fileserver.feature.settings.FolderIconSet
 import com.j2team.fileserver.feature.settings.SettingsScreen
 import com.j2team.fileserver.feature.settings.SettingsStore
 import com.j2team.fileserver.feature.serversettings.ServerSettingsScreen
+import com.j2team.fileserver.feature.sync.FolderSyncService
 import com.j2team.fileserver.feature.transfers.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -88,6 +82,11 @@ class MainActivity : ComponentActivity() {
                 onLanguageChanged = ::applyLanguage,
             )
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        FolderSyncService.refresh(this)
     }
 
     override fun onDestroy() {
@@ -125,9 +124,11 @@ private fun FileServerApp(
         val screen = Screen.valueOf(screenName)
         var profiles by remember { mutableStateOf(serverStore.all()) }
         var selectedId by rememberSaveable { mutableStateOf<String?>(null) }
+        var editingServerId by rememberSaveable { mutableStateOf<String?>(null) }
         var browserPath by rememberSaveable { mutableStateOf("/") }
         var transfersReturnScreenName by rememberSaveable { mutableStateOf(Screen.Servers.name) }
         val selected = profiles.firstOrNull { it.id == selectedId }
+        val editingProfile = profiles.firstOrNull { it.id == editingServerId }
         var connectionError by remember { mutableStateOf<String?>(null) }
         val scope = rememberCoroutineScope()
         val context = LocalContext.current
@@ -145,7 +146,10 @@ private fun FileServerApp(
                     profiles = profiles,
                     folderIconSet = settings.folderIconSet,
                     sessionRepository = sessionRepository,
-                    onAdd = { screenName = Screen.AddServer.name },
+                    onAdd = {
+                        editingServerId = null
+                        screenName = Screen.AddServer.name
+                    },
                     error = connectionError,
                     onOpen = { profile ->
                         connectionError = null
@@ -165,6 +169,10 @@ private fun FileServerApp(
                             }
                         }
                     },
+                    onEdit = { profile ->
+                        editingServerId = profile.id
+                        screenName = Screen.AddServer.name
+                    },
                     onDelete = {
                         sessionRepository.clear(it.id)
                         serverStore.delete(it.id)
@@ -172,12 +180,38 @@ private fun FileServerApp(
                     },
                     onSettings = { screenName = Screen.Settings.name },
                 )
-                Screen.AddServer -> AddServerScreen(
-                    onBack = { screenName = Screen.Servers.name },
+                Screen.AddServer -> ServerEditorScreen(
+                    existing = editingProfile,
+                    onBack = {
+                        editingServerId = null
+                        screenName = Screen.Servers.name
+                    },
                     onSave = { raw, name ->
-                        Endpoint.normalize(raw).onSuccess {
-                            serverStore.create(name.ifBlank { "${it.host}:${it.port}" }, it.scheme, it.host, it.port, it.basePath)
+                        Endpoint.normalize(raw).onSuccess { normalized ->
+                            val current = editingProfile
+                            if (current == null) {
+                                serverStore.create(
+                                    name.ifBlank { "${normalized.host}:${normalized.port}" },
+                                    normalized.scheme,
+                                    normalized.host,
+                                    normalized.port,
+                                    normalized.basePath,
+                                )
+                            } else {
+                                val updated = current.copy(
+                                    displayName = name.ifBlank { "${normalized.host}:${normalized.port}" },
+                                    scheme = normalized.scheme,
+                                    host = normalized.host,
+                                    port = normalized.port,
+                                    basePath = normalized.basePath.ifBlank { "/" },
+                                )
+                                if (updated.endpoint != current.endpoint) {
+                                    sessionRepository.clear(current.id)
+                                }
+                                serverStore.save(updated)
+                            }
                             profiles = serverStore.all()
+                            editingServerId = null
                             screenName = Screen.Servers.name
                         }
                     },
@@ -271,6 +305,7 @@ private fun ServersScreen(
     error: String?,
     onAdd: () -> Unit,
     onOpen: (ServerProfile) -> Unit,
+    onEdit: (ServerProfile) -> Unit,
     onDelete: (ServerProfile) -> Unit,
     onSettings: () -> Unit,
 ) {
@@ -311,7 +346,7 @@ private fun ServersScreen(
             } else {
                 LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     items(profiles, key = { it.id }) { profile ->
-                        ServerCard(profile, folderIconSet, sessionRepository, { onOpen(profile) }, { onDelete(profile) })
+                        ServerCard(profile, folderIconSet, sessionRepository, { onOpen(profile) }, { onEdit(profile) }, { onDelete(profile) })
                     }
                 }
             }
@@ -331,7 +366,14 @@ private fun ServersScreen(
 }
 
 @Composable
-private fun ServerCard(profile: ServerProfile, folderIconSet: FolderIconSet, sessionRepository: SessionRepository, onClick: () -> Unit, onDelete: () -> Unit) {
+private fun ServerCard(
+    profile: ServerProfile,
+    folderIconSet: FolderIconSet,
+    sessionRepository: SessionRepository,
+    onClick: () -> Unit,
+    onEdit: () -> Unit,
+    onDelete: () -> Unit,
+) {
     var menu by remember { mutableStateOf(false) }
     var online by remember(profile.endpoint) { mutableStateOf(false) }
     LaunchedEffect(profile.endpoint) {
@@ -361,8 +403,14 @@ private fun ServerCard(profile: ServerProfile, folderIconSet: FolderIconSet, ses
                 DropdownMenu(
                     expanded = menu,
                     onDismissRequest = { menu = false },
-                    modifier = Modifier.width(104.dp),
+                    modifier = Modifier.width(116.dp),
                 ) {
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.edit), modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center) },
+                        onClick = { menu = false; onEdit() },
+                        modifier = Modifier.height(40.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp),
+                    )
                     DropdownMenuItem(
                         text = { Text(stringResource(R.string.delete), modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center) },
                         onClick = { menu = false; onDelete() },
@@ -376,12 +424,17 @@ private fun ServerCard(profile: ServerProfile, folderIconSet: FolderIconSet, ses
 }
 
 @Composable
-private fun AddServerScreen(onBack: () -> Unit, onSave: (String, String) -> Unit) {
-    var endpoint by remember { mutableStateOf("") }
-    var name by remember { mutableStateOf("") }
-    var error by remember { mutableStateOf<String?>(null) }
+private fun ServerEditorScreen(
+    existing: ServerProfile?,
+    onBack: () -> Unit,
+    onSave: (String, String) -> Unit,
+) {
+    var endpoint by remember(existing?.id) { mutableStateOf(existing?.endpoint?.removeSuffix("/") ?: "") }
+    var name by remember(existing?.id) { mutableStateOf(existing?.displayName ?: "") }
+    var error by remember(existing?.id) { mutableStateOf<String?>(null) }
+    val invalidUrlMessage = stringResource(R.string.invalid_url)
     Column(Modifier.fillMaxSize()) {
-        AppBar(stringResource(R.string.add_server), onBack)
+        AppBar(stringResource(if (existing == null) R.string.add_server else R.string.edit_server), onBack)
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             OutlinedTextField(
                 endpoint, { endpoint = it; error = null },
@@ -399,12 +452,12 @@ private fun AddServerScreen(onBack: () -> Unit, onSave: (String, String) -> Unit
                 onClick = {
                     Endpoint.normalize(endpoint).fold(
                         onSuccess = { onSave(endpoint, name) },
-                        onFailure = { error = it.message ?: "URL không hợp lệ" },
+                        onFailure = { error = it.message ?: invalidUrlMessage },
                     )
                 },
                 modifier = Modifier.fillMaxWidth().height(56.dp),
                 shape = RoundedCornerShape(18.dp),
-            ) { Text(stringResource(R.string.save_server)) }
+            ) { Text(stringResource(if (existing == null) R.string.save_server else R.string.save)) }
         }
     }
 }
@@ -470,200 +523,6 @@ internal fun LoginScreen(
                 modifier = Modifier.fillMaxWidth().height(56.dp),
                 shape = RoundedCornerShape(18.dp),
             ) { Text(if (busy) stringResource(R.string.connecting) else stringResource(R.string.sign_in)) }
-        }
-    }
-}
-
-@Composable
-private fun LegacyBrowserScreen(
-    profile: ServerProfile?,
-    settings: AppSettings,
-    transferStore: TransferStore,
-    sessionRepository: SessionRepository,
-    onBack: () -> Unit,
-    onTransfers: () -> Unit,
-) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    var path by remember { mutableStateOf(profile?.basePath ?: "/") }
-    var resources by remember { mutableStateOf<List<RemoteResource>>(emptyList()) }
-    var error by remember { mutableStateOf<String?>(null) }
-    var downloadError by remember { mutableStateOf<String?>(null) }
-    val downloadDirectoryUnavailable = stringResource(R.string.download_directory_unavailable)
-    var loading by remember { mutableStateOf(false) }
-    var preview by remember { mutableStateOf<RemoteResource?>(null) }
-
-    fun refresh() {
-        val current = profile ?: return
-        loading = true
-        scope.launch {
-            val result = withContext(Dispatchers.IO) { sessionRepository.list(current, path) }
-            loading = false
-            result.onSuccess { list ->
-                resources = list.filterNot { it.name.startsWith(".") }
-                    .sortedWith(compareByDescending<RemoteResource> { it.isDirectory }.thenBy { it.name.lowercase() })
-                error = null
-            }.onFailure { error = it.message }
-        }
-    }
-    LaunchedEffect(profile, path) { refresh() }
-
-    val uploadPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null && profile != null) {
-            scope.launch {
-                val name = context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-                    val index = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
-                    if (cursor.moveToFirst() && index >= 0) cursor.getString(index) else null
-                } ?: "upload.bin"
-                val temp = File(context.cacheDir, name)
-                withContext(Dispatchers.IO) { context.contentResolver.openInputStream(uri)?.use { input -> temp.outputStream().use(input::copyTo) } }
-                var task = transferStore.enqueue(name, path, TransferDirection.Upload, temp.length())
-                task = transferStore.save(task.copy(state = TransferState.Running))
-                withContext(Dispatchers.IO) {
-                    sessionRepository.uploadOnce(profile, path, temp) { sent, _ -> transferStore.update(task.id, sent, TransferState.Running) }
-                }.onSuccess { transferStore.update(task.id, task.totalBytes, TransferState.Completed); refresh() }
-                    .onFailure { transferStore.update(task.id, task.transferredBytes, TransferState.Failed, it.message) }
-                temp.delete()
-            }
-        }
-    }
-
-    if (preview != null && profile != null) {
-        PreviewScreen(profile, preview!!, transferStore, sessionRepository, onBack = { preview = null })
-        return
-    }
-
-    Column(Modifier.fillMaxSize()) {
-        AppBar(profile?.displayName ?: stringResource(R.string.app_name), onBack, action = {
-            IconButton(onClick = onTransfers, modifier = Modifier.size(48.dp)) { Icon(painterResource(AppIcons.Transfers), stringResource(R.string.transfers)) }
-        })
-        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            if (BrowserPath.normalize(path) != "/") TextButton(onClick = { path = BrowserPath.parent(path) }) { Text("‹") }
-            Text(path, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-            IconButton(onClick = { uploadPicker.launch(arrayOf("*/*")) }, modifier = Modifier.size(48.dp)) { Icon(painterResource(AppIcons.Upload), stringResource(R.string.upload)) }
-        }
-        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text(stringResource(R.string.list), fontWeight = FontWeight.Medium)
-            Text(stringResource(R.string.items_count, resources.size), color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-        if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
-        error?.let { Text(stringResource(R.string.connection_failed, it), color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(16.dp)) }
-        downloadError?.let { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(16.dp)) }
-        LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            items(resources, key = { it.path }) { item ->
-                FileRow(
-                    item = item,
-                    settings = settings,
-                    onOpen = { if (item.isDirectory) path = item.path else preview = item },
-                    onDownload = {
-                        if (profile != null) {
-                            scope.launch {
-                                val task = transferStore.enqueue(item.name, item.path, TransferDirection.Download, item.size)
-                                val treeUri = settings.downloadTreeUri
-                                val destination = if (treeUri == null) {
-                                    File(context.getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS), item.name)
-                                } else {
-                                    File(context.cacheDir, "download-${task.id}")
-                                }
-                                downloadError = null
-                                transferStore.update(task.id, 0, TransferState.Running)
-                                val downloaded = withContext(Dispatchers.IO) {
-                                    sessionRepository.download(profile, item.path, destination) { read, _ -> transferStore.update(task.id, read, TransferState.Running) }
-                                }
-                                downloaded.onSuccess { file ->
-                                    val saved = treeUri?.let { selectedTree ->
-                                        withContext(Dispatchers.IO) { runCatching { copyToDownloadTree(context.contentResolver, selectedTree, file, item.name) } }
-                                    } ?: Result.success(Unit)
-                                    saved.onSuccess {
-                                        transferStore.update(task.id, item.size, TransferState.Completed)
-                                    }.onFailure {
-                                        transferStore.update(task.id, 0, TransferState.Failed, it.message)
-                                        downloadError = downloadDirectoryUnavailable
-                                    }
-                                    if (treeUri != null) file.delete()
-                                }.onFailure { transferStore.update(task.id, 0, TransferState.Failed, it.message) }
-                            }
-                        }
-                    },
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun FileRow(item: RemoteResource, settings: AppSettings, onOpen: () -> Unit, onDownload: () -> Unit) {
-    Card(
-        modifier = Modifier.fillMaxWidth().height(72.dp).clickable(onClick = onOpen),
-        shape = RoundedCornerShape(12.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-    ) {
-        Row(Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-            Icon(painterResource(folderIconResource(settings.folderIconSet)), contentDescription = null, modifier = Modifier.size(40.dp), tint = Color.Unspecified)
-            Spacer(Modifier.width(12.dp))
-            Column(Modifier.weight(1f)) {
-                Text(item.name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(if (item.isDirectory) stringResource(R.string.folder) else formatBytes(item.size), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-            if (item.isDirectory) Text("›", style = MaterialTheme.typography.titleLarge)
-            else IconButton(onClick = onDownload, modifier = Modifier.size(48.dp)) { Icon(painterResource(AppIcons.Download), stringResource(R.string.download)) }
-        }
-    }
-}
-
-@Composable
-private fun LegacyTransfersScreen(store: TransferStore, onBack: () -> Unit) {
-    var tasks by remember { mutableStateOf(store.all()) }
-    Column(Modifier.fillMaxSize()) {
-        AppBar(stringResource(R.string.transfers), onBack)
-        if (tasks.isEmpty()) Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text(stringResource(R.string.no_transfers), color = MaterialTheme.colorScheme.onSurfaceVariant) }
-        else LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(tasks, key = { it.id }) { task ->
-                Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp)) {
-                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Row { Text(if (task.direction == TransferDirection.Download) "↓" else "↑"); Spacer(Modifier.width(12.dp)); Text(task.name, modifier = Modifier.weight(1f)); Text(task.state.name) }
-                        LinearProgressIndicator(progress = { task.progress }, modifier = Modifier.fillMaxWidth())
-                        Text("${formatBytes(task.transferredBytes)} / ${formatBytes(task.totalBytes)}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        if (!task.isActive) TextButton(onClick = { store.remove(task.id); tasks = store.all() }) { Text(stringResource(R.string.delete)) }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun LegacySettingsScreen(
-    settings: AppSettings,
-    onBack: () -> Unit,
-    onTransfers: () -> Unit,
-    onChanged: (AppSettings) -> Unit,
-) {
-    Column(Modifier.fillMaxSize()) {
-        AppBar(stringResource(R.string.settings), onBack)
-        Card(
-            Modifier.fillMaxWidth().padding(16.dp).height(96.dp),
-            shape = RoundedCornerShape(16.dp),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
-        ) {
-            Row(Modifier.fillMaxSize().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-                Image(painterResource(R.drawable.server_icon), null, Modifier.size(48.dp))
-                Spacer(Modifier.width(12.dp))
-                Column { Text(stringResource(R.string.app_name), style = MaterialTheme.typography.titleMedium); Text("Android native • v1.0", color = MaterialTheme.colorScheme.onSurfaceVariant) }
-            }
-        }
-        Text(stringResource(R.string.theme), fontWeight = FontWeight.Medium, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
-        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            AppTheme.entries.forEach { theme ->
-                FilterChip(
-                    selected = settings.theme == theme,
-                    onClick = { onChanged(settings.copy(theme = theme)) },
-                    label = { Text(when (theme) { AppTheme.System -> stringResource(R.string.theme_system); AppTheme.Light -> stringResource(R.string.theme_light); AppTheme.Dark -> stringResource(R.string.theme_dark) }) },
-                )
-            }
-        }
-        Button(onClick = onTransfers, modifier = Modifier.fillMaxWidth().padding(16.dp).height(56.dp), shape = RoundedCornerShape(18.dp)) {
-            Text(stringResource(R.string.open_transfers))
         }
     }
 }
